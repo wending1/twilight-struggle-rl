@@ -94,6 +94,9 @@ class V2Trajectory:
     side: int                     # 0=US, 1=USSR
     opp_bucket: int               # 0..OPP_MODE_DIM-1
 
+    # Detached off-policy behavior IS weight `clip(pi_old / mu, 0.05, 1.0)` (exact 1.0 on clean steps)
+    dec_beh_weight: Optional[np.ndarray] = None      # [D] float32
+
     # Optional soft distillation targets (used only by v2/distill.py)
     dec_soft_probs: Optional[np.ndarray] = None      # [D, 774] float32
     dec_teacher_value: Optional[np.ndarray] = None   # [D] float32
@@ -160,6 +163,11 @@ def collate_v2_trajectories(
         batch["dec_returns"] = _to_dev(np.concatenate([t.dec_returns for t in trajs], axis=0), torch.float32)
         batch["dec_advantages"] = _to_dev(np.concatenate([t.dec_advantages for t in trajs], axis=0), torch.float32)
         batch["dec_is_explore"] = _to_dev(np.concatenate([t.dec_is_explore for t in trajs], axis=0), torch.bool)
+        beh_ws = [
+            t.dec_beh_weight if t.dec_beh_weight is not None else np.ones(t.num_decisions, dtype=np.float32)
+            for t in trajs
+        ]
+        batch["dec_beh_weight"] = _to_dev(np.concatenate(beh_ws, axis=0), torch.float32)
     if include_distill_fields:
         batch["dec_actions"] = _to_dev(np.concatenate([t.dec_actions for t in trajs], axis=0), torch.long)
         if all(t.dec_soft_probs is not None for t in trajs):
@@ -379,6 +387,12 @@ class _PlayerBuffer:
         log_iw = np.clip(pi_lps - mu_lps, -20.0, 20.0)
         rho = np.minimum(1.0, np.exp(log_iw)).astype(np.float32)
         c_trace = rho
+        # Detached off-policy behavior IS weight for factored PPO surrogate:
+        #   w_beh * min(r_theta * A, clip(r_theta, 1-c_lo, 1+c_hi) * A) with r_theta = pi_theta / pi_old!
+        # Always exact 1.0 on clean steps; prevents step-0 clipping dead-zones on explore_eps & explore_temp!
+        beh_weight = np.clip(rho, 0.05, 1.0).astype(np.float32)
+        is_exp_arr = np.asarray(self.dec_is_explore, dtype=bool)
+        beh_weight = np.where(is_exp_arr, beh_weight, np.ones_like(beh_weight))
 
         advs = np.zeros(D, dtype=np.float32)
         vs_minus_v = np.zeros(D, dtype=np.float32)
@@ -404,13 +418,14 @@ class _PlayerBuffer:
             dec_legal_masks=np.stack(self.dec_masks, axis=0).astype(bool),
             dec_critic_extra=np.stack(self.dec_cextras, axis=0).astype(np.float32),
             dec_actions=np.asarray(self.dec_actions, dtype=np.int64),
-            dec_old_logp=mu_lps,
+            dec_old_logp=pi_lps,
             dec_old_values=vals,
             dec_returns=rets.astype(np.float32),
             dec_advantages=advs,
-            dec_is_explore=np.asarray(self.dec_is_explore, dtype=bool),
+            dec_is_explore=is_exp_arr,
             side=int(self.side),
             opp_bucket=int(self.opp_bucket),
+            dec_beh_weight=beh_weight,
         )
 
 

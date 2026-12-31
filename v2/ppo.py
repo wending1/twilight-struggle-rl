@@ -162,6 +162,10 @@ class V2Top3League:
         if V1_ANCHOR_KEY in elos:
             shift = self.v1_anchor_elo - elos[V1_ANCHOR_KEY]
             elos = {k: round(v + shift, 1) for k, v in elos.items()}
+        elif self.member_key(0) in elos:
+            # Anchor Gate #1 cleanly to iter_0 = v1_anchor_elo until V1_ANCHOR_KEY enters on Gate #2!
+            shift = self.v1_anchor_elo - elos[self.member_key(0)]
+            elos = {k: round(v + shift, 1) for k, v in elos.items()}
         for m in self.members:
             if m["key"] in elos:
                 m["elo"] = float(elos[m["key"]])
@@ -222,6 +226,62 @@ class V2Top3League:
         if not valid:
             return None
         return str(valid[int(rng.integers(0, len(valid)))]["path"])
+
+
+def _merge_arena_results(s1: Dict[str, Any], s2: Dict[str, Any]) -> Dict[str, Any]:
+    """Combine Stage-1 and Stage-2 paired mirror Arena dicts into exact 80-game totals."""
+    g1 = int(s1["games"])
+    g2 = int(s2["games"])
+    tot_g = max(1, g1 + g2)
+    p1 = max(1, g1 // 2)
+    p2 = max(1, g2 // 2)
+    tot_p = max(1, p1 + p2)
+
+    a_wins_us = int(s1["a_wins_us"]) + int(s2["a_wins_us"])
+    a_wins_ussr = int(s1["a_wins_ussr"]) + int(s2["a_wins_ussr"])
+    a_wins = a_wins_us + a_wins_ussr
+    a_losses = int(s1["a_losses"]) + int(s2["a_losses"])
+    draws = int(s1["draws"]) + int(s2["draws"])
+
+    us_pts = float(s1["a_win_rate_us"]) * p1 + float(s2["a_win_rate_us"]) * p2
+    ussr_pts = float(s1["a_win_rate_ussr"]) * p1 + float(s2["a_win_rate_ussr"]) * p2
+
+    def _wavg(key: str) -> float:
+        return (float(s1[key]) * g1 + float(s2[key]) * g2) / float(tot_g)
+
+    def _merge_counts(d1: Dict[str, int], d2: Dict[str, int]) -> Dict[str, int]:
+        out = dict(d1)
+        for k, v in d2.items():
+            out[k] = out.get(k, 0) + int(v)
+        return out
+
+    return {
+        "agent_a": s1["agent_a"],
+        "agent_b": s1["agent_b"],
+        "games": g1 + g2,
+        "a_wins": a_wins,
+        "a_wins_us": a_wins_us,
+        "a_wins_ussr": a_wins_ussr,
+        "a_losses": a_losses,
+        "draws": draws,
+        "a_win_rate": (a_wins + 0.5 * draws) / float(tot_g),
+        "a_win_rate_us": us_pts / float(tot_p),
+        "a_win_rate_ussr": ussr_pts / float(tot_p),
+        "a_unforced_d1_pct": _wavg("a_unforced_d1_pct"),
+        "a_trapped_d1_pct": _wavg("a_trapped_d1_pct"),
+        "a_defcon_suicide_pct": _wavg("a_defcon_suicide_pct"),
+        "forced_opp_d1_pct": _wavg("forced_opp_d1_pct"),
+        "opp_d1_pct": _wavg("opp_d1_pct"),
+        "a_held_scoring_pct": _wavg("a_held_scoring_pct"),
+        "avg_turn": _wavg("avg_turn"),
+        "a_inf_pct": _wavg("a_inf_pct"),
+        "a_coup_pct": _wavg("a_coup_pct"),
+        "a_realign_pct": _wavg("a_realign_pct"),
+        "a_win_reasons": _merge_counts(s1.get("a_win_reasons", {}), s2.get("a_win_reasons", {})),
+        "a_loss_reasons": _merge_counts(s1.get("a_loss_reasons", {}), s2.get("a_loss_reasons", {})),
+        "stop_reasons": _merge_counts(s1.get("stop_reasons", {}), s2.get("stop_reasons", {})),
+        "stage2_confirmed": True,
+    }
 
 
 def ppo_update_v2(
@@ -330,17 +390,23 @@ def ppo_update_v2(
             advs = batch["dec_advantages"]
             rets = batch["dec_returns"]
             is_exp = batch["dec_is_explore"]
+            beh_w = batch["dec_beh_weight"]
 
             logits_t = tempered_masked_logits(out.masked_logits, lmask, rollout_temp)
             log_probs_all = F.log_softmax(logits_t, dim=-1)
             new_lp = log_probs_all.gather(1, acts.unsqueeze(1)).squeeze(1)
 
-            # Exact behavior importance ratio (pi_theta / mu), clamped safely at exp(2.0)=7.39 (NO Dual-Clip!)
+            # Factored off-policy PPO surrogate:
+            #   - Trust-region clip applies strictly to policy drift `r_theta = pi_theta / pi_old`
+            #     (always 1.0 at step 0 -> ZERO clipping dead-zone on explore_eps or explore_temp!)
+            #   - Detached behavior IS weight `beh_w = clip(pi_old / mu, 0.05, 1.0)` (exact 1.0 on
+            #     clean steps) scales off-policy explore moves without inflating rare probes!
+            #   - Clamped at exp(2.0)=7.39 with NO Dual-Clip.
             log_ratio = torch.clamp(new_lp - old_lp, -20.0, 2.0)
             ratio = torch.exp(log_ratio)
             surr1 = ratio * advs
             surr2 = torch.clamp(ratio, 1.0 - clip_low, 1.0 + clip_high) * advs
-            pol_loss = -torch.min(surr1, surr2).mean()
+            pol_loss = -(beh_w * torch.min(surr1, surr2)).mean()
 
             # Standard PPO clipped value loss protects shared trunk across ~20 updates/iter (`critic_lr_mult=1.0`)
             if vf_clip > 0.0:
@@ -669,13 +735,9 @@ def run_v2_ppo_campaign(cfg: V2CampaignConfig) -> None:
                 batch_size=min(40, cfg.eval_pairs * 2),
                 device=device,
             )
-            tot_g = int(gate_s1["games"])
-            tot_w = float(gate_s1["a_wins"]) + 0.5 * float(gate_s1["draws"])
-            tot_ud1 = int(round(gate_s1["a_unforced_d1_pct"] * tot_g))
-            tot_hs = int(round(gate_s1["a_held_scoring_pct"] * tot_g))
-            wr1 = tot_w / max(1, tot_g)
-            ud1_1 = tot_ud1 / max(1, tot_g)
-            hs_1 = tot_hs / max(1, tot_g)
+            wr1 = float(gate_s1["a_win_rate"])
+            ud1_1 = float(gate_s1["a_unforced_d1_pct"])
+            hs_1 = float(gate_s1["a_held_scoring_pct"])
 
             # Stage-2 40g confirmation ONLY when Stage-1 passes >= 55% & safety guards (eliminates 26.8% coin-flip ratchet!)
             gate_res = gate_s1
@@ -690,21 +752,11 @@ def run_v2_ppo_campaign(cfg: V2CampaignConfig) -> None:
                     batch_size=min(40, cfg.eval_pairs * 2),
                     device=device,
                 )
-                g2 = int(gate_s2["games"])
-                tot_g += g2
-                tot_w += float(gate_s2["a_wins"]) + 0.5 * float(gate_s2["draws"])
-                tot_ud1 += int(round(gate_s2["a_unforced_d1_pct"] * g2))
-                tot_hs += int(round(gate_s2["a_held_scoring_pct"] * g2))
-                gate_res = {
-                    **gate_s1,
-                    "games": tot_g,
-                    "a_win_rate": tot_w / max(1, tot_g),
-                    "a_unforced_d1_pct": tot_ud1 / max(1, tot_g),
-                    "a_held_scoring_pct": tot_hs / max(1, tot_g),
-                    "stage2_confirmed": True,
-                }
+                gate_res = _merge_arena_results(gate_s1, gate_s2)
             del champ_eval
 
+            tot_g = int(gate_res["games"])
+            tot_w = float(gate_res["a_wins"]) + 0.5 * float(gate_res["draws"])
             wr = float(gate_res["a_win_rate"])
             ud1 = float(gate_res["a_unforced_d1_pct"])
             hs = float(gate_res["a_held_scoring_pct"])
@@ -866,8 +918,10 @@ def run_v2_ppo_campaign(cfg: V2CampaignConfig) -> None:
 
 
 __all__ = [
+    "V1_ANCHOR_KEY",
     "V2CampaignConfig",
     "V2Top3League",
+    "_merge_arena_results",
     "compute_damped_periodic_lr",
     "ppo_update_v2",
     "run_v2_ppo_campaign",

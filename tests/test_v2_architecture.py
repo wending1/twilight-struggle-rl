@@ -34,7 +34,7 @@ from v2.action_space import (
 )
 from v2.distill import collect_v1_teacher_trajectories, distill_epoch_on_trajectories
 from v2.model import RMSNorm, TwilightStruggleV2Policy, build_v2_param_groups
-from v2.ppo import V1_ANCHOR_KEY, V2Top3League, compute_damped_periodic_lr, ppo_update_v2
+from v2.ppo import V1_ANCHOR_KEY, V2Top3League, _merge_arena_results, compute_damped_periodic_lr, ppo_update_v2
 from v2.rollout import (
     V2Trajectory,
     _PlayerBuffer,
@@ -844,8 +844,113 @@ def test_v21_decoupled_weight_decay_vtrace_and_bt_elo_league(tmp_path: Path) -> 
     assert tr.dec_advantages[1] < -1.20
     assert abs(tr.dec_advantages[0]) < 0.03, f"Off-policy blunder leaked un-cut to clean Step 0: {tr.dec_advantages[0]}"
     assert abs(tr.dec_returns[0]) < 0.03
+    # Verify factored off-policy PPO stores exact pi_logp (NOT mu_logp) + detached beh_weight in [0.05, 1.0]!
+    assert tr.dec_beh_weight is not None
+    assert abs(float(tr.dec_old_logp[1]) - float(np.log(1e-4))) < 1e-5
+    assert float(tr.dec_beh_weight[0]) == 1.0
+    assert abs(float(tr.dec_beh_weight[1]) - 0.05) < 1e-6  # clip(0.01, 0.05, 1.0) = 0.05!
 
-    # 3. Global BT Elo Top-3 League anchored to V1_ANCHOR_KEY prevents FIFO collapse!
+    # Verify non-zero step-0 gradient on rare explore_eps blunder (no clipping dead-zone when pi_old/mu < 0.50!)
+    m_grad = TwilightStruggleV2Policy.create_small_test_model()
+    env_g = TwilightStruggleEnv(seed=78)
+    vec_g, mask_g, meta_g = encode_v2_obs(env_g.state, observer=env_g.state.active_player)
+    act_g = int(np.flatnonzero(mask_g)[0])
+    with torch.no_grad():
+        b_ref = collate_v2_trajectories(
+            [
+                V2Trajectory(
+                    tok_is_dec=np.ones(1, dtype=bool),
+                    ev_act_ids=np.full(1, NUM_ACTIONS_V2, dtype=np.int16),
+                    ev_sides=np.zeros(1, dtype=np.uint8),
+                    tok_turns=np.full(1, meta_g[0], dtype=np.uint8),
+                    tok_ars=np.full(1, meta_g[1], dtype=np.uint8),
+                    tok_dec_types=np.full(1, meta_g[2], dtype=np.uint8),
+                    dec_states=vec_g[None, :],
+                    dec_legal_masks=mask_g[None, :],
+                    dec_critic_extra=np.zeros((1, 228), dtype=np.float32),
+                    dec_actions=np.array([act_g], dtype=np.int64),
+                    dec_old_logp=np.zeros(1, dtype=np.float32),
+                    dec_old_values=np.zeros(1, dtype=np.float32),
+                    dec_returns=np.zeros(1, dtype=np.float32),
+                    dec_advantages=np.array([-1.25], dtype=np.float32),
+                    dec_is_explore=np.array([True], dtype=bool),
+                    side=0,
+                    opp_bucket=0,
+                    dec_beh_weight=np.array([0.23], dtype=np.float32),
+                )
+            ],
+            device=torch.device("cpu"),
+        )
+        out_ref = m_grad.forward_sequence(
+            b_ref["tok_is_dec"], b_ref["ev_act_ids"], b_ref["ev_sides"],
+            b_ref["tok_turns"], b_ref["tok_ars"], b_ref["tok_dec_types"],
+            b_ref["dec_states"], b_ref["dec_legal_masks"], b_ref["dec_critic_extra"],
+        )
+        pi_lp_exact = float(torch.nn.functional.log_softmax(out_ref.masked_logits, dim=-1)[0, act_g].item())
+    tr_blunder = V2Trajectory(
+        tok_is_dec=np.ones(1, dtype=bool),
+        ev_act_ids=np.full(1, NUM_ACTIONS_V2, dtype=np.int16),
+        ev_sides=np.zeros(1, dtype=np.uint8),
+        tok_turns=np.full(1, meta_g[0], dtype=np.uint8),
+        tok_ars=np.full(1, meta_g[1], dtype=np.uint8),
+        tok_dec_types=np.full(1, meta_g[2], dtype=np.uint8),
+        dec_states=vec_g[None, :],
+        dec_legal_masks=mask_g[None, :],
+        dec_critic_extra=np.zeros((1, 228), dtype=np.float32),
+        dec_actions=np.array([act_g], dtype=np.int64),
+        dec_old_logp=np.array([pi_lp_exact], dtype=np.float32),
+        dec_old_values=np.zeros(1, dtype=np.float32),
+        dec_returns=np.zeros(1, dtype=np.float32),
+        dec_advantages=np.array([-1.25], dtype=np.float32),
+        dec_is_explore=np.array([True], dtype=bool),
+        side=0,
+        opp_bucket=0,
+        dec_beh_weight=np.array([0.23], dtype=np.float32),
+    )
+    w_before = m_grad.policy_head.weight.detach().clone()
+    opt_g = torch.optim.AdamW(build_v2_param_groups(m_grad, lr=1e-3, weight_decay=0.0))
+    ppo_update_v2(m_grad, opt_g, [tr_blunder], device=torch.device("cpu"), mb_trajs=1, grad_accum=1, vf_coef=0.0, belief_coef=0.0, ent_coef=0.0)
+    assert float((m_grad.policy_head.weight - w_before).abs().max().item()) > 1e-6, (
+        "Dead-zone regression: policy received zero gradient on rare explore_eps blunder!"
+    )
+
+    # 3. Gate #1 anchor fallback (pins iter_0 = 1868.0 before V1_ANCHOR_KEY exists) + BT Elo non-FIFO!
+    lg1 = V2Top3League(tmp_path / "gate1_lg", max_members=3, v1_anchor_elo=1868.0)
+    lg1.add_champion(m, iteration=0, cum_games=0)
+    lg1.record_match(lg1.member_key(4), lg1.member_key(0), 50.0, 80)
+    lg1.add_champion(m, iteration=4, cum_games=400)
+    elo_map_g1 = {mem["iter"]: mem["elo"] for mem in lg1.members}
+    assert abs(elo_map_g1[0] - 1868.0) < 1e-6, f"Gate #1 drifted iter_0 off 1868.0: {elo_map_g1}"
+    assert elo_map_g1[4] > 1868.0
+
+    # 4. Full Stage-2 Arena dict merge (all 80-game totals accurately combined!)
+    s1 = {
+        "agent_a": "cand", "agent_b": "champ", "games": 40,
+        "a_wins": 22, "a_wins_us": 12, "a_wins_ussr": 10, "a_losses": 18, "draws": 0,
+        "a_win_rate": 0.55, "a_win_rate_us": 0.60, "a_win_rate_ussr": 0.50,
+        "a_unforced_d1_pct": 0.05, "a_trapped_d1_pct": 0.0, "a_defcon_suicide_pct": 0.05,
+        "forced_opp_d1_pct": 0.025, "opp_d1_pct": 0.05, "a_held_scoring_pct": 0.0,
+        "avg_turn": 8.0, "a_inf_pct": 0.80, "a_coup_pct": 0.18, "a_realign_pct": 0.02,
+        "a_win_reasons": {"VP_TRACK": 22}, "a_loss_reasons": {"FINAL_SCORING": 18},
+        "stop_reasons": {"VP_TRACK": 22, "FINAL_SCORING": 18},
+    }
+    s2 = {
+        "agent_a": "cand", "agent_b": "champ", "games": 40,
+        "a_wins": 24, "a_wins_us": 10, "a_wins_ussr": 14, "a_losses": 14, "draws": 2,
+        "a_win_rate": 0.625, "a_win_rate_us": 0.55, "a_win_rate_ussr": 0.70,
+        "a_unforced_d1_pct": 0.0, "a_trapped_d1_pct": 0.025, "a_defcon_suicide_pct": 0.025,
+        "forced_opp_d1_pct": 0.05, "opp_d1_pct": 0.10, "a_held_scoring_pct": 0.0,
+        "avg_turn": 9.0, "a_inf_pct": 0.76, "a_coup_pct": 0.20, "a_realign_pct": 0.04,
+        "a_win_reasons": {"VP_TRACK": 20, "FINAL_SCORING": 4}, "a_loss_reasons": {"FINAL_SCORING": 14},
+        "stop_reasons": {"VP_TRACK": 20, "FINAL_SCORING": 20},
+    }
+    merged = _merge_arena_results(s1, s2)
+    assert merged["games"] == 80 and merged["a_wins"] == 46 and merged["draws"] == 2 and merged["a_losses"] == 32
+    assert abs(merged["a_win_rate"] - 47.0 / 80.0) < 1e-6
+    assert abs(merged["a_realign_pct"] - 0.03) < 1e-6
+    assert merged["stop_reasons"]["VP_TRACK"] == 42 and merged["stage2_confirmed"] is True
+
+    # 5. Global BT Elo Top-3 League anchored to V1_ANCHOR_KEY prevents FIFO collapse!
     lg = V2Top3League(tmp_path / "bt_lg", max_members=3, v1_anchor_elo=1868.0)
     lg.add_champion(m, iteration=0, cum_games=0)
     lg.add_champion(m, iteration=4, cum_games=400)
