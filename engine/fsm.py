@@ -824,6 +824,23 @@ class TwilightStruggleEnv:
                 us_c = st.pending_headline[Side.US]
                 ussr_c = st.pending_headline[Side.USSR]
                 if us_c is not None or ussr_c is not None:
+                    # Both players' chosen Headlines are now simultaneously revealed on the table:
+                    # replace current-turn CHOOSE_HEADLINE records clone-safely with `public=True`!
+                    for h_i in range(len(st.history) - 1, -1, -1):
+                        rec = st.history[h_i]
+                        if rec.turn != st.turn:
+                            break
+                        if rec.decision_type == DecisionType.CHOOSE_HEADLINE and not rec.public:
+                            st.history[h_i] = ActionRecord(
+                                step=rec.step,
+                                turn=rec.turn,
+                                ar=rec.ar,
+                                player=rec.player,
+                                decision_type=rec.decision_type,
+                                action_id=rec.action_id,
+                                public=True,
+                                summary=rec.summary,
+                            )
                     st.pending_headline = [None, None]
                     st.headline_revealed_side = None
                     if us_c is not None:
