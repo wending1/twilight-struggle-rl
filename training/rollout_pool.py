@@ -72,6 +72,7 @@ class WorkerShmViews:
         self.masks = _alloc((max_envs, num_actions), np.bool_)
         self.is_learner = _alloc((max_envs,), np.bool_)
         self.sides = _alloc((max_envs,), np.int8)
+        self.step_kind = _alloc((max_envs,), np.int8)
         self.total_bytes = off
 
     @staticmethod
@@ -88,6 +89,7 @@ class WorkerShmViews:
             ((max_envs,), np.int32),
             ((max_envs, num_actions), np.bool_),
             ((max_envs,), np.bool_),
+            ((max_envs,), np.int8),
             ((max_envs,), np.int8),
         ):
             off = _align8(off + int(np.prod(shape)) * np.dtype(dt).itemsize)
@@ -184,13 +186,21 @@ def _worker_main(
                     continue
 
                 is_lrn = not (mode == "league" and side_i != l_side_i)
+                if mode == "explore_eps":
+                    skind = 1 if side_i == l_side_i else 3
+                elif mode == "explore_temp":
+                    skind = 2 if side_i == l_side_i else 3
+                else:
+                    skind = 0
+                is_trained = is_lrn and (skind != 3)
                 vec, m, pids, psides = encode_actor_obs(st, observer=side, legal_mask=mask, max_len=hist_len)
-                if is_lrn:
+                if is_trained:
                     opp_b = resolve_opp_bucket_idx(mode, style_key)
                     extra = vectorize_critic_extra(st, observer=side, opp_bucket_idx=opp_b)
                     phi_cur = float(board_potential(st, side)) if pbrs_anneal != 0.0 else 0.0
                     views.extras[n_act] = extra
                 else:
+                    views.extras[n_act] = 0.0
                     phi_cur = 0.0
 
                 views.states[n_act] = vec
@@ -200,7 +210,8 @@ def _worker_main(
                 views.is_learner[n_act] = is_lrn
                 views.env_gidx[n_act] = gidx
                 views.sides[n_act] = side_i
-                slot_meta.append((li, side_i, is_lrn, phi_cur))
+                views.step_kind[n_act] = skind
+                slot_meta.append((li, side_i, is_trained, phi_cur))
                 n_act += 1
                 break
         return n_act
@@ -393,6 +404,7 @@ class PingPongRolloutPool:
         self._buf_ex: Optional[np.ndarray] = None
         self._buf_a: Optional[np.ndarray] = None
         self._buf_lp: Optional[np.ndarray] = None
+        self._buf_exp: Optional[np.ndarray] = None  # bool: True on explore_eps / explore_temp steps
         self._buf_ref: Optional[np.ndarray] = None
         atexit.register(self.close)
 
@@ -412,6 +424,7 @@ class PingPongRolloutPool:
             self._buf_ex = _grow(self._buf_ex, (self.extra_dim,), np.float32)
             self._buf_a = _grow(self._buf_a, (), np.int64)
             self._buf_lp = _grow(self._buf_lp, (), np.float32)
+            self._buf_exp = _grow(self._buf_exp, (), bool)
             if compute_ref_kl or self._buf_ref is not None:
                 self._buf_ref = _grow(self._buf_ref, (self.num_actions,), np.float16)
             self._buf_cap = new_cap
@@ -485,12 +498,11 @@ class PingPongRolloutPool:
         rollout_temp: float,
         compute_ref_kl: bool,
         reward_cfg: Any,
-        tempered_logits_fn: Any,
         gae_gamma: Optional[float] = None,
         gae_lam: float = 0.994,
         preserve_order: bool = True,
-        meta_explore_flags: Optional[Sequence[bool]] = None,
-        meta_explore_eps: float = 0.0,
+        explore_eps: float = 0.01,
+        explore_temp: float = 1.25,
     ) -> Tuple[Dict[str, np.ndarray], Dict[str, Any]]:
         """Collect all `len(all_modes)` games with 2-group ping-pong CPU/GPU overlap."""
         import torch
@@ -499,7 +511,13 @@ class PingPongRolloutPool:
         from encoding.action_space import ACT_OP_INFLUENCE, ACT_OP_REALIGN
         from eval.arena import empty_stop_reasons
         from model.inference import batched_policy_step
-        from training.common import sample_rollout_actions
+        from training.common import (
+            STEP_KIND_CLEAN_OPP_UNTRAINED,
+            STEP_KIND_CLEAN_TRAIN,
+            STEP_KIND_EXPLORE_EPS,
+            STEP_KIND_EXPLORE_TEMP,
+            sample_mixed_policy_actions,
+        )
 
         num_games = len(all_modes)
         rcfg_dict = {
@@ -530,6 +548,7 @@ class PingPongRolloutPool:
         wave_opp_buckets: List[np.ndarray] = []
         wave_extras: List[np.ndarray] = []
         wave_is_us: List[np.ndarray] = []
+        wave_is_explore: List[np.ndarray] = []
 
         stats: Dict[str, Any] = {
             "games": 0,
@@ -550,6 +569,10 @@ class PingPongRolloutPool:
             "vs_style_wins": {},
             "vs_league_games": 0,
             "vs_league_wins": 0,
+            "exp_eps_games": 0,
+            "exp_eps_wins": 0,
+            "exp_temp_games": 0,
+            "exp_temp_wins": 0,
             "op_choices": 0,
             "realign_picks": 0,
             "reasons": Counter(),
@@ -678,9 +701,18 @@ class PingPongRolloutPool:
 
                     # 3. Batched GPU bf16 inference for learner slots via pinned H2D staging
                     if l_total > 0:
+                        kind_np = np.empty((l_total,), dtype=np.int8)
+                        k_off = 0
+                        for w, idx in l_slices:
+                            cnt = len(idx)
+                            kind_np[k_off : k_off + cnt] = self._views[w].step_kind[idx]
+                            k_off += cnt
+                        tr_mask = kind_np != STEP_KIND_CLEAN_OPP_UNTRAINED
+                        n_tr = int(tr_mask.sum())
                         row_s = chunk_offset
-                        row_e = row_s + l_total
-                        self._ensure_rollout_buf(row_e, compute_ref_kl)
+                        row_e = row_s + n_tr
+                        if n_tr > 0:
+                            self._ensure_rollout_buf(row_e, compute_ref_kl)
                         assert (
                             self._buf_s is not None
                             and self._buf_m is not None
@@ -689,6 +721,7 @@ class PingPongRolloutPool:
                             and self._buf_ex is not None
                             and self._buf_a is not None
                             and self._buf_lp is not None
+                            and self._buf_exp is not None
                         )
 
                         if use_cuda:
@@ -713,53 +746,75 @@ class PingPongRolloutPool:
                             h_t = self._pin_h[:l_total].to(device, non_blocking=True)
                             sd_t = self._pin_sd[:l_total].to(device, non_blocking=True)
                             ex_t = self._pin_ex[:l_total].to(device, non_blocking=True)
+                            kind_t = torch.from_numpy(kind_np).to(device, non_blocking=True)
                         else:
-                            off = row_s
+                            tmp_s = np.empty((l_total, self.state_dim), dtype=np.float32)
+                            tmp_m = np.empty((l_total, self.num_actions), dtype=bool)
+                            tmp_h = np.empty((l_total, self.hist_len), dtype=np.int64)
+                            tmp_sd = np.empty((l_total, self.hist_len), dtype=np.int64)
+                            tmp_ex = np.empty((l_total, self.extra_dim), dtype=np.float32)
+                            off = 0
                             for w, idx in l_slices:
                                 v = self._views[w]
                                 cnt = len(idx)
-                                self._buf_s[off : off + cnt] = v.states[idx]
-                                self._buf_m[off : off + cnt] = v.masks[idx]
-                                self._buf_h[off : off + cnt] = v.h_ids[idx]
-                                self._buf_sd[off : off + cnt] = v.h_sides[idx]
-                                self._buf_ex[off : off + cnt] = v.extras[idx]
+                                tmp_s[off : off + cnt] = v.states[idx]
+                                tmp_m[off : off + cnt] = v.masks[idx]
+                                tmp_h[off : off + cnt] = v.h_ids[idx]
+                                tmp_sd[off : off + cnt] = v.h_sides[idx]
+                                tmp_ex[off : off + cnt] = v.extras[idx]
                                 off += cnt
-                            s_t = torch.from_numpy(self._buf_s[row_s:row_e])
-                            m_t = torch.from_numpy(self._buf_m[row_s:row_e]).bool()
-                            h_t = torch.from_numpy(self._buf_h[row_s:row_e])
-                            sd_t = torch.from_numpy(self._buf_sd[row_s:row_e])
-                            ex_t = torch.from_numpy(self._buf_ex[row_s:row_e])
+                            s_t = torch.from_numpy(tmp_s)
+                            m_t = torch.from_numpy(tmp_m).bool()
+                            h_t = torch.from_numpy(tmp_h)
+                            sd_t = torch.from_numpy(tmp_sd)
+                            ex_t = torch.from_numpy(tmp_ex)
+                            kind_t = torch.from_numpy(kind_np)
 
                         with torch.inference_mode():
                             # Launch GPU forward FIRST, then overlap CPU persistent-buffer writes while GPU runs!
                             with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
                                 out = policy(s_t, m_t, h_t, sd_t, critic_extra=ex_t)
-                            if use_cuda:
-                                self._buf_s[row_s:row_e] = ps_np[:l_total]
-                                self._buf_m[row_s:row_e] = pm_np[:l_total]
-                                self._buf_h[row_s:row_e] = ph_np[:l_total]
-                                self._buf_sd[row_s:row_e] = psd_np[:l_total]
-                                self._buf_ex[row_s:row_e] = pex_np[:l_total]
+                            if n_tr > 0:
+                                if use_cuda:
+                                    if n_tr == l_total:
+                                        self._buf_s[row_s:row_e] = ps_np[:l_total]
+                                        self._buf_m[row_s:row_e] = pm_np[:l_total]
+                                        self._buf_h[row_s:row_e] = ph_np[:l_total]
+                                        self._buf_sd[row_s:row_e] = psd_np[:l_total]
+                                        self._buf_ex[row_s:row_e] = pex_np[:l_total]
+                                    else:
+                                        self._buf_s[row_s:row_e] = ps_np[:l_total][tr_mask]
+                                        self._buf_m[row_s:row_e] = pm_np[:l_total][tr_mask]
+                                        self._buf_h[row_s:row_e] = ph_np[:l_total][tr_mask]
+                                        self._buf_sd[row_s:row_e] = psd_np[:l_total][tr_mask]
+                                        self._buf_ex[row_s:row_e] = pex_np[:l_total][tr_mask]
+                                else:
+                                    if n_tr == l_total:
+                                        self._buf_s[row_s:row_e] = tmp_s
+                                        self._buf_m[row_s:row_e] = tmp_m
+                                        self._buf_h[row_s:row_e] = tmp_h
+                                        self._buf_sd[row_s:row_e] = tmp_sd
+                                        self._buf_ex[row_s:row_e] = tmp_ex
+                                    else:
+                                        self._buf_s[row_s:row_e] = tmp_s[tr_mask]
+                                        self._buf_m[row_s:row_e] = tmp_m[tr_mask]
+                                        self._buf_h[row_s:row_e] = tmp_h[tr_mask]
+                                        self._buf_sd[row_s:row_e] = tmp_sd[tr_mask]
+                                        self._buf_ex[row_s:row_e] = tmp_ex[tr_mask]
 
-                            beh_logits = tempered_logits_fn(out.masked_logits.float(), m_t, rollout_temp)
-                            if meta_explore_eps > 0.0 and meta_explore_flags is not None:
-                                exp_row_t = torch.tensor(
-                                    [bool(meta_explore_flags[gi]) for _, _, gi, _ in l_refs],
-                                    dtype=torch.bool,
-                                    device=device,
-                                )
-                            else:
-                                exp_row_t = None
-                            act_t, logp_t = sample_rollout_actions(
-                                beh_logits,
+                            act_t, logp_t = sample_mixed_policy_actions(
+                                out.masked_logits.float(),
                                 m_t,
-                                is_explore_row=exp_row_t,
-                                meta_explore_eps=meta_explore_eps,
+                                step_kind=kind_t,
+                                rollout_temp=rollout_temp,
+                                explore_eps=explore_eps,
+                                explore_temp=explore_temp,
                             )
-                            is_op_t = m_t[:, ACT_OP_INFLUENCE : ACT_OP_REALIGN + 1].any(dim=-1)
-                            stats["op_choices"] += int(is_op_t.sum().item())
-                            stats["realign_picks"] += int((is_op_t & (act_t == ACT_OP_REALIGN)).sum().item())
-                            if compute_ref_kl:
+                            # Track realign rate strictly on clean T=1.0 policy picks so telemetry isn't distorted by eps noise
+                            is_clean_op_t = (kind_t == STEP_KIND_CLEAN_TRAIN) & m_t[:, ACT_OP_INFLUENCE : ACT_OP_REALIGN + 1].any(dim=-1)
+                            stats["op_choices"] += int(is_clean_op_t.sum().item())
+                            stats["realign_picks"] += int((is_clean_op_t & (act_t == ACT_OP_REALIGN)).sum().item())
+                            if compute_ref_kl and n_tr > 0:
                                 with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
                                     if hasattr(ref_policy, "value_head"):
                                         ref_out = ref_policy(s_t, m_t, h_t, sd_t, policy_only=True)
@@ -779,17 +834,31 @@ class PingPongRolloutPool:
                         logp_np = logp_t.cpu().numpy().astype(np.float32, copy=False)
                         vals_np = out.value.float().cpu().numpy()
 
-                        self._buf_a[row_s:row_e] = acts_np
-                        self._buf_lp[row_s:row_e] = logp_np
-                        if compute_ref_kl and ref_lp_np is not None and self._buf_ref is not None:
-                            self._buf_ref[row_s:row_e] = ref_lp_np
+                        if n_tr > 0:
+                            if n_tr == l_total:
+                                self._buf_a[row_s:row_e] = acts_np
+                                self._buf_lp[row_s:row_e] = logp_np
+                                self._buf_exp[row_s:row_e] = (kind_np == STEP_KIND_EXPLORE_EPS) | (kind_np == STEP_KIND_EXPLORE_TEMP)
+                                if compute_ref_kl and ref_lp_np is not None and self._buf_ref is not None:
+                                    self._buf_ref[row_s:row_e] = ref_lp_np
+                            else:
+                                kind_tr = kind_np[tr_mask]
+                                self._buf_a[row_s:row_e] = acts_np[tr_mask]
+                                self._buf_lp[row_s:row_e] = logp_np[tr_mask]
+                                self._buf_exp[row_s:row_e] = (kind_tr == STEP_KIND_EXPLORE_EPS) | (kind_tr == STEP_KIND_EXPLORE_TEMP)
+                                if compute_ref_kl and ref_lp_np is not None and self._buf_ref is not None:
+                                    self._buf_ref[row_s:row_e] = ref_lp_np[tr_mask]
 
                         acts_list = acts_np.tolist()
                         vals_list = vals_np.tolist()
+                        tr_list = tr_mask.tolist()
+                        tr_cursor = row_s
                         for k, (w, slot, gi, si) in enumerate(l_refs):
                             self._views[w].actions[slot] = acts_list[k]
-                            traj_rows[gi][si].append(row_s + k)
-                            traj_vals[gi][si].append(vals_list[k])
+                            if tr_list[k]:
+                                traj_rows[gi][si].append(tr_cursor)
+                                traj_vals[gi][si].append(vals_list[k])
+                                tr_cursor += 1
                         chunk_offset = row_e
 
                     # 4. Signal workers with ZERO league-opp slots to STEP immediately on CPU
@@ -872,6 +941,14 @@ class PingPongRolloutPool:
                     stats["vs_league_games"] += 1
                     if rec["winner"] == l_side_i:
                         stats["vs_league_wins"] += 1
+                elif mode == "explore_eps" and l_side_i is not None:
+                    stats["exp_eps_games"] += 1
+                    if rec["winner"] == l_side_i:
+                        stats["exp_eps_wins"] += 1
+                elif mode == "explore_temp" and l_side_i is not None:
+                    stats["exp_temp_games"] += 1
+                    if rec["winner"] == l_side_i:
+                        stats["exp_temp_wins"] += 1
 
                 sides_to_train = [0, 1] if mode == "self" else ([l_side_i] if l_side_i is not None else [])
                 opp_b = int(rec.get("opp_bucket", 0))
@@ -960,6 +1037,7 @@ class PingPongRolloutPool:
                             "opp_buckets": ob_sc,
                             "extras": self._buf_ex[:chunk_offset],
                             "is_us": us_sc,
+                            "is_explore": self._buf_exp[:chunk_offset],
                         },
                         stats,
                     )
@@ -971,6 +1049,7 @@ class PingPongRolloutPool:
                 wave_extras.append(self._buf_ex[:chunk_offset][order_idx])
                 wave_actions.append(self._buf_a[:chunk_offset][order_idx])
                 wave_old_logp.append(self._buf_lp[:chunk_offset][order_idx])
+                wave_is_explore.append(self._buf_exp[:chunk_offset][order_idx])
                 if compute_ref_kl and self._buf_ref is not None:
                     wave_ref_logp.append(self._buf_ref[:chunk_offset][order_idx])
                 wave_returns.append(cat_rets)
@@ -1004,6 +1083,7 @@ class PingPongRolloutPool:
             "opp_buckets": _cat_or_empty(wave_opp_buckets, (), np.int8),
             "extras": _cat_or_empty(wave_extras, (self.extra_dim,), np.float32),
             "is_us": _cat_or_empty(wave_is_us, (), bool),
+            "is_explore": _cat_or_empty(wave_is_explore, (), bool),
         }
         return batch, stats
 

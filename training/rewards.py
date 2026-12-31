@@ -35,9 +35,9 @@ class RewardConfig:
     win_reward: float = 1.0
     loss_reward: float = -1.0
     # Strictly zero-sum official outcome + margin reward (r_US + r_USSR == 0.0 ALWAYS):
-    #   - Instant auto-victories (VP_TRACK +/-20, EUROPE_CONTROL, DEFCON_SUICIDE [forced or unforced],
+    #   - Instant auto-victories (VP_TRACK +/-20, EUROPE_CONTROL, WARGAMES, DEFCON_SUICIDE [forced or unforced],
     #     CUBAN_MISSILE_CRISIS, HELD_SCORING_CARD) give +(1.0 + w) to winner and -(1.0 + w) to loser.
-    #   - FINAL_SCORING / WARGAMES give +/-(1.0 + w * min(1.0, |vp| / 20.0)).
+    #   - Turn-10 FINAL_SCORING gives +/-(1.0 + w * min(1.0, |vp| / 20.0)).
     # Zero ad-hoc asymmetric extra penalties by default so Nash equilibrium is never distorted!
     terminal_vp_margin_weight: float = 0.25
     defcon_suicide_extra_penalty: float = 0.0
@@ -136,13 +136,12 @@ def compute_terminal_reward(
         reward += cfg.loss_reward
 
     # Strictly zero-sum official outcome + VP margin (r_US == -r_USSR on 100% of terminal states!):
-    #   - Every instant auto-victory (VP_TRACK, EUROPE_CONTROL, DEFCON_SUICIDE [incl. forced traps!],
-    #     CUBAN_MISSILE_CRISIS, HELD_SCORING_CARD) awards full +/- (1.0 + w) = +/-1.25, so forcing an
-    #     opponent into DEFCON 1 or winning Europe Control is valued identically to +20 VP (zero VP farming!),
-    #     and trapped DEFCON-1 losses are never punished harder than -20 VP blowouts!
-    #   - Turn-10 FINAL_SCORING & WARGAMES scale smoothly by official |VP|/20 in [1.00, 1.25].
+    #   - Every instant auto-victory (VP_TRACK, EUROPE_CONTROL, WARGAMES, DEFCON_SUICIDE [incl. forced traps!],
+    #     CUBAN_MISSILE_CRISIS, HELD_SCORING_CARD) awards full +/- (1.0 + w) = +/-1.25, so taking a guaranteed
+    #     Wargames instant win, forcing DEFCON 1, or winning Europe Control is never penalized vs +20 VP farming!
+    #   - Turn-10 FINAL_SCORING scales smoothly by official |VP|/20 in [1.00, 1.25].
     if cfg.terminal_vp_margin_weight != 0.0 and final_state.winner != Side.NEUTRAL:
-        if final_state.win_reason in (WinReason.FINAL_SCORING, WinReason.WARGAMES):
+        if final_state.win_reason == WinReason.FINAL_SCORING:
             margin = min(1.0, abs(float(final_state.vp)) / 20.0)
         else:
             margin = 1.0

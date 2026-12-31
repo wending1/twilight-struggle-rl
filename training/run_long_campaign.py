@@ -145,7 +145,7 @@ def main() -> None:
     parser.add_argument("--lr-peak-decay", type=float, default=0.78, help="Multiplicative damping on peak LR per period")
     parser.add_argument("--lr-floor-decay", type=float, default=0.90, help="Multiplicative damping on floor LR per period")
     parser.add_argument("--lr-min-floor", type=float, default=1.0e-5, help="Hard asymptotic floor LR across late periods")
-    parser.add_argument("--critic-lr-mult", type=float, default=2.0, help="LR multiplier on Asymmetric Critic & Belief heads")
+    parser.add_argument("--critic-lr-mult", type=float, default=1.0, help="LR multiplier on Asymmetric Critic & Belief heads")
     parser.add_argument("--base-ent", type=float, default=0.0010)
     parser.add_argument("--min-ent", type=float, default=0.0004)
     parser.add_argument("--ent-target", type=float, default=0.45, help="Target-hinged raw entropy floor in nats")
@@ -159,12 +159,14 @@ def main() -> None:
     parser.add_argument("--target-kl", type=float, default=0.03)
     parser.add_argument("--heur-frac", type=float, default=-1.0, help="Override rollout training-style fraction (-1 = automatic cosine/stage schedule)")
     parser.add_argument("--league-frac", type=float, default=0.15, help="Fraction of rollouts vs era-spaced competitive RL League")
+    parser.add_argument("--explore-eps-frac", type=float, default=0.0, help="Fraction of games as paired single-side uniform-eps explorer vs clean self-play")
+    parser.add_argument("--explore-eps", type=float, default=0.01, help="Uniform legal-action mixing prob on explore-eps lane")
+    parser.add_argument("--explore-temp-frac", type=float, default=0.0, help="Fraction of games as paired single-side mild-temp explorer vs clean self-play")
+    parser.add_argument("--explore-temp", type=float, default=1.25, help="Sampling temperature on explore-temp lane")
     parser.add_argument("--rollout-heur", type=str, default="train_styles", choices=["train_styles"] + list(TRAIN_STYLE_BOTS))
     parser.add_argument("--eval-anchor", type=str, default=HELDOUT_STYLE_BOT, choices=[HELDOUT_STYLE_BOT])
     parser.add_argument("--async-cpu-eval", action="store_true", help="Run Arena Gates in a background CPU process so GPU training never stalls")
     parser.add_argument("--rollout-workers", type=int, default=8, help="Persistent CPU workers for Ping-Pong double-buffered rollouts (0/1 = single-process)")
-    parser.add_argument("--meta-explore-frac", type=float, default=0.25, help="Fraction of rollout games with epsilon-floor exploration on CHOOSE_OP_TYPE & CHOOSE_PLAY_MODE")
-    parser.add_argument("--meta-explore-eps", type=float, default=0.05, help="Uniform mixing epsilon on meta-decisions inside explorer games")
     parser.add_argument("--no-lora", action="store_true", help="Full fine-tuning if using an HF backbone like Qwen/Qwen2.5-0.5B")
     args = parser.parse_args()
 
@@ -234,17 +236,24 @@ def main() -> None:
         if args.heur_frac >= 0.0:
             h_frac = args.heur_frac
         lg_frac = max(0.0, min(1.0 - h_frac, args.league_frac))
-        self_frac = max(0.0, 1.0 - h_frac - lg_frac)
+        exp_eps_f = max(0.0, min(1.0 - h_frac - lg_frac, args.explore_eps_frac))
+        exp_temp_f = max(0.0, min(1.0 - h_frac - lg_frac - exp_eps_f, args.explore_temp_frac))
+        self_frac = max(0.0, 1.0 - h_frac - lg_frac - exp_eps_f - exp_temp_f)
         lr_mode_str = (
             f"periodic:{args.lr_period_iters}it/off{lr_iter_offset}/w{args.warmup_iters}/d{args.lr_peak_decay:.2f}/critic{args.critic_lr_mult:.1f}x"
             if args.lr_period_iters > 0
             else f"global_cos/critic{args.critic_lr_mult:.1f}x"
         )
+        exp_banner = ""
+        if exp_eps_f > 0.0:
+            exp_banner += f"/eps:{exp_eps_f:.0%}@{args.explore_eps:.3f}"
+        if exp_temp_f > 0.0:
+            exp_banner += f"/temp:{exp_temp_f:.0%}@{args.explore_temp:.2f}"
         print(
             f"\n================ FULL-RL WAVE #{wave_num} (cum_games={st['total_games']:,}, "
             f"eff_mb={args.batch_size * args.grad_accum}, lr={lr_s:.2e}->{lr_e:.2e}[{lr_mode_str}], "
             f"ent={ent_s:.4f}->{ent_e:.4f}, kl={kl:.4f}, temp={temp:.2f}, pbrs={pbrs_s:.2f}->{pbrs_e:.2f}, "
-            f"mix=self:{self_frac:.0%}/league:{lg_frac:.0%}/{args.rollout_heur}:{h_frac:.0%}, "
+            f"mix=self:{self_frac:.0%}/league:{lg_frac:.0%}{exp_banner}/{args.rollout_heur}:{h_frac:.0%}, "
             f"eval_anchor={args.eval_anchor}) ================"
         )
 
@@ -279,6 +288,10 @@ def main() -> None:
             rolling_kl=True,
             heuristic_frac=h_frac,
             league_frac=lg_frac,
+            explore_eps_frac=exp_eps_f,
+            explore_eps=args.explore_eps,
+            explore_temp_frac=exp_temp_f,
+            explore_temp=args.explore_temp,
             rollout_heur=args.rollout_heur,
             eval_anchor=args.eval_anchor,
             pbrs_start=pbrs_s,
@@ -290,8 +303,6 @@ def main() -> None:
             rollout_workers=args.rollout_workers,
             gae_gamma=args.gae_gamma,
             gae_lam=args.gae_lam,
-            meta_explore_frac=args.meta_explore_frac,
-            meta_explore_eps=args.meta_explore_eps,
             out_path=champ_path,
             latest_path=latest_path,
             optim_path=optim_path,
@@ -303,23 +314,24 @@ def main() -> None:
         # If latest diverged (rollback requested since wave start), restart next wave cleanly from Champion!
         init_ckpt = latest_path if (REPO_ROOT / latest_path).exists() else champ_path
 
-        print(f"\n=== Post-Wave #{wave_num} Round-Robin Elo Tournament ({st['total_games']:,} total RL games) ===")
-        agents = [HELDOUT_STYLE_BOT, *TRAIN_STYLE_BOTS]
+        print(f"\n=== Post-Wave #{wave_num} Pure-RL Round-Robin Elo Tournament ({st['total_games']:,} total RL games) ===")
+        agents = []
         league_dir = CKPT_DIR / "league"
         if league_dir.exists():
             for lp in sorted(league_dir.glob("ppo_iter_*.pt")):
                 rel_lp = str(lp.relative_to(REPO_ROOT)).replace("\\", "/")
                 if rel_lp not in agents:
                     agents.append(rel_lp)
-        if not any(a.startswith("checkpoints/league/") for a in agents) and champ_path not in agents:
+        if champ_path not in agents and (REPO_ROOT / champ_path).exists():
             agents.append(champ_path)
-        run_tournament(
-            agents,
-            pairs=args.eval_pairs,
-            batch_size=min(48, args.batch_envs),
-            base_seed=200000 + wave_num * 50000,
-            auto_prune=True,
-        )
+        if len(agents) >= 2:
+            run_tournament(
+                agents,
+                pairs=args.eval_pairs,
+                batch_size=min(48, args.batch_envs),
+                base_seed=200000 + wave_num * 50000,
+                auto_prune=True,
+            )
 
 
 if __name__ == "__main__":

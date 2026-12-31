@@ -139,19 +139,21 @@ def test_fast_scatter_preserve_order_false_matches_multiset() -> None:
 
 
 def test_max_neighbor_gnn_zero_init_migration_and_safe_serialization(tmp_path) -> None:
-    """Upgrading a pre-max-neighbor `[*, 2H]` GNN checkpoint to `[*, 3H]` must be bit-for-bit identical,
-    and both `weights_only=True` `.pt` and `.safetensors` serialization must round-trip cleanly!
+    """Upgrading legacy `[F, 2H]` and `[F, 3H]` GNN checkpoints to true-topology `[2F+1, 4H]`
+    must be bit-for-bit identical, and both `weights_only=True` `.pt` and `.safetensors` must round-trip!
     """
     policy = TwilightStruggleLLMPolicy.create_full_rl_transformer(
         hidden_size=64, num_layers=1, num_heads=2, adapter_hidden=32,
         use_graph_conv=True, init_card_semantics_from_hf=None,
     ).float().eval()
 
-    # Build a synthetic legacy `[*, 128]` checkpoint (zeroing the max-neighbor columns) and verify exact 0.0 parity
+    # Build a synthetic legacy `[18, 128]` checkpoint AND a `[18, 192]` checkpoint and verify exact 0.0 parity
     with torch.no_grad():
+        policy.prefix_adapter.graph_conv.in_proj.weight[:, 18:].zero_()
         policy.prefix_adapter.graph_conv.msg1.weight[:, 128:].zero_()
         policy.prefix_adapter.graph_conv.msg2.weight[:, 128:].zero_()
     legacy_sd = {k: v.detach().cpu().clone() for k, v in policy.state_dict().items()}
+    legacy_sd["prefix_adapter.graph_conv.in_proj.weight"] = legacy_sd["prefix_adapter.graph_conv.in_proj.weight"][:, :18]
     legacy_sd["prefix_adapter.graph_conv.msg1.weight"] = legacy_sd["prefix_adapter.graph_conv.msg1.weight"][:, :128]
     legacy_sd["prefix_adapter.graph_conv.msg2.weight"] = legacy_sd["prefix_adapter.graph_conv.msg2.weight"][:, :128]
     legacy_pt = tmp_path / "legacy_gnn.pt"
@@ -159,8 +161,18 @@ def test_max_neighbor_gnn_zero_init_migration_and_safe_serialization(tmp_path) -
 
     reloaded_pt, info_pt = TwilightStruggleLLMPolicy.load_checkpoint(str(legacy_pt), device="cpu")
     assert info_pt["tag"] == "legacy"
-    assert reloaded_pt.prefix_adapter.graph_conv.msg1.weight.shape == (64, 192)
-    assert reloaded_pt.prefix_adapter.graph_conv.msg2.weight.shape == (18, 192)
+    assert reloaded_pt.prefix_adapter.graph_conv.in_proj.weight.shape == (64, 37)
+    assert reloaded_pt.prefix_adapter.graph_conv.msg1.weight.shape == (64, 256)
+    assert reloaded_pt.prefix_adapter.graph_conv.msg2.weight.shape == (18, 256)
+
+    # Also verify 3H (`192`-col) checkpoint migration
+    mid_sd = {k: v.detach().cpu().clone() for k, v in policy.state_dict().items()}
+    mid_sd["prefix_adapter.graph_conv.in_proj.weight"] = mid_sd["prefix_adapter.graph_conv.in_proj.weight"][:, :18]
+    mid_sd["prefix_adapter.graph_conv.msg1.weight"] = mid_sd["prefix_adapter.graph_conv.msg1.weight"][:, :192]
+    mid_sd["prefix_adapter.graph_conv.msg2.weight"] = mid_sd["prefix_adapter.graph_conv.msg2.weight"][:, :192]
+    mid_pt = tmp_path / "mid_gnn.pt"
+    torch.save({"model_meta": policy.model_meta, "state_dict": mid_sd, "extra_info": {"tag": "mid3h"}}, mid_pt)
+    reloaded_mid, _ = TwilightStruggleLLMPolicy.load_checkpoint(str(mid_pt), device="cpu")
 
     st_file = tmp_path / "model.safetensors"
     reloaded_pt.save_checkpoint(str(st_file), extra_info={"elo": np.float32(1720.5)})
@@ -175,9 +187,12 @@ def test_max_neighbor_gnn_zero_init_migration_and_safe_serialization(tmp_path) -
     with torch.no_grad():
         o_ref = policy(s, m, h, sd_t)
         o_pt = reloaded_pt(s, m, h, sd_t)
+        o_mid = reloaded_mid(s, m, h, sd_t)
         o_st = reloaded_st(s, m, h, sd_t)
     assert torch.equal(o_ref.masked_logits, o_pt.masked_logits)
     assert torch.equal(o_ref.value, o_pt.value)
+    assert torch.equal(o_ref.masked_logits, o_mid.masked_logits)
+    assert torch.equal(o_ref.value, o_mid.value)
     assert torch.equal(o_ref.masked_logits, o_st.masked_logits)
     assert torch.equal(o_ref.value, o_st.value)
 

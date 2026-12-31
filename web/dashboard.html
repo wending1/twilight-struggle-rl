@@ -1114,18 +1114,30 @@ function renderRolloutPanel(lb, run) {
   const getForcedD1 = (r) => r.forced_d1_pct != null ? r.forced_d1_pct : srPct(r, 'DEFCON_FORCED');
   const getHeldSc = (r) => r.held_sc_pct != null ? r.held_sc_pct : srPct(r, 'HELD_SCORING_CARD');
 
+  // Robust percentile bounds so a single experimental spike never flattens normal trends
+  // (hover tooltips still show the exact unclipped numeric values).
+  const robustQuantile = (arr, q) => {
+    const clean = arr.filter(v => v != null && !Number.isNaN(v)).sort((a, b) => a - b);
+    if (!clean.length) return null;
+    const idx = Math.min(clean.length - 1, Math.max(0, Math.floor((clean.length - 1) * q)));
+    return clean[idx];
+  };
+
   const milMax = steps.length
-    ? Math.max(4, Math.ceil(Math.max(...steps.flatMap(s => [s.avg_milops_loss_us || 0, s.avg_milops_loss_ussr || 0])) + 0.5))
+    ? Math.max(4, Math.ceil((robustQuantile(steps.flatMap(s => [s.avg_milops_loss_us || 0, s.avg_milops_loss_ussr || 0]), 0.99) ?? 4) + 0.5))
     : 6;
+  const ppoQ98 = robustQuantile(steps.flatMap(s => [s.ent || 0, s.vf_loss || 0, (s.kl || 0) * 10]), 0.985) ?? 0.9;
   const ppoMax = steps.length
-    ? Math.max(1.5, Math.ceil((Math.max(...steps.flatMap(s => [s.ent || 0, s.vf_loss || 0, (s.kl || 0) * 10])) + 0.25) * 4) / 4)
-    : 2.0;
+    ? Math.min(2.0, Math.max(0.8, Math.ceil((ppoQ98 + 0.15) * 4) / 4))
+    : 1.5;
 
   const wrVals = steps.flatMap(r => [r.roll_lg_wr, (r.roll_us_wr || r.roll_ussr_wr) ? r.roll_us_wr : null, (r.roll_us_wr || r.roll_ussr_wr) ? r.roll_ussr_wr : null]).filter(v => v != null);
-  const wrMin = wrVals.length ? Math.max(0, Math.floor((Math.min(35, ...wrVals) - 5) / 10) * 10) : 20;
-  const wrMax = wrVals.length ? Math.min(100, Math.ceil((Math.max(65, ...wrVals) + 5) / 10) * 10) : 80;
+  const wrMin = wrVals.length ? Math.max(0, Math.floor((Math.min(35, robustQuantile(wrVals, 0.02) ?? 35) - 5) / 10) * 10) : 20;
+  const wrMax = wrVals.length ? Math.min(100, Math.ceil((Math.max(65, robustQuantile(wrVals, 0.98) ?? 65) + 5) / 10) * 10) : 80;
   const turnVals = steps.map(r => r.avg_turn).filter(v => v != null);
-  const turnMin = turnVals.length ? Math.max(1, Math.min(5, Math.floor(Math.min(...turnVals) - 0.5))) : 4;
+  const turnMin = turnVals.length ? Math.max(4, Math.min(6, Math.floor((robustQuantile(turnVals, 0.02) ?? 6) - 0.5))) : 5;
+  const d1Vals = steps.flatMap(r => [getUnforcedD1(r) || 0, getForcedD1(r) || 0, getHeldSc(r) || 0]);
+  const d1Max = Math.min(60, Math.max(25, Math.ceil(((robustQuantile(d1Vals, 0.985) ?? 20) + 3) / 5) * 5));
 
   const last = steps.length > 0 ? steps[steps.length - 1] : null;
   const chartConfigs = {
@@ -1182,7 +1194,7 @@ function renderRolloutPanel(lb, run) {
       live: last ? `Unf ${(getUnforcedD1(last) ?? 0).toFixed(1)}% · Trap ${(getForcedD1(last) ?? 0).toFixed(1)}%` : '',
       legend: '<span style="color:#f97316;">● Unforced D1↓</span><span style="color:#22d3ee;">● Forced Trap↑</span><span style="color:#c084fc;">● Held SC↓</span>',
       opts: {
-        yMin: 0, yMax: Math.max(25, Math.ceil(Math.max(10, ...steps.flatMap(r => [getUnforcedD1(r) || 0, getForcedD1(r) || 0, getHeldSc(r) || 0])) / 10) * 10),
+        yMin: 0, yMax: d1Max,
         yTicks: 4, yFmt: v => v.toFixed(0) + '%',
         series: [
           { name: 'Unforced D1', color: '#f97316', width: 2.4, get: getUnforcedD1, fmt: v => v.toFixed(1) + '%' },

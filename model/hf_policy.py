@@ -122,34 +122,43 @@ def _sanitize_for_json(obj: Any) -> Any:
 
 
 class BoardGraphConv(nn.Module):
-    """2-layer normalized graph message passing over the exact 84-country Twilight Struggle map.
+    """2-layer true-topology PNA/GIN graph message passing over the exact 84-country Twilight Struggle map.
 
-    Aggregates both mean and sparse max neighbor channels (`[self || mean_neigh || max_neigh]`
-    across all 224 directed map borders) so sharp single-neighbor coup/control threats and
-    realignment modifiers are never diluted by high-degree averaging.
+    Preserves exact degree-unnormalized neighbor counts alongside mean & sharp max channels:
+      - Layer-0 input: `[cmat || deg_norm || (A_offdiag/4 @ cmat)]` (exact 1-hop neighbor sums + map degree)
+      - Layers 1 & 2:  `[self || mean_neigh || max_neigh || sum_neigh]` across all 224 directed map borders
+    so exact controlled-neighbor counts (realignment modifiers), regional isolation/encirclement, and
+    sharp single-neighbor threats are never washed out by per-node `1/deg(u)` averaging.
     """
 
     def __init__(self, feat_dim: int = COUNTRY_FEAT_DIM, hidden_dim: int = 64):
         super().__init__()
-        adj = torch.eye(NUM_COUNTRIES, dtype=torch.float32)
+        eye = torch.eye(NUM_COUNTRIES, dtype=torch.float32)
+        adj_off = torch.zeros((NUM_COUNTRIES, NUM_COUNTRIES), dtype=torch.float32)
         edge_src: List[int] = []
         edge_dst: List[int] = []
         for u in range(NUM_COUNTRIES):
             for v in ADJACENCY[u]:
-                adj[u, v] = 1.0
+                adj_off[u, v] = 1.0
                 edge_src.append(v)
                 edge_dst.append(u)
+        adj = eye + adj_off
         deg = adj.sum(dim=1, keepdim=True).clamp_min(1.0)
-        a_norm = adj / deg  # Row-normalized mean aggregator
+        a_norm = adj / deg  # Row-normalized mean aggregator (self + neighbors)
+        a_sum = adj_off / 4.0  # Constant-scaled off-diagonal SUM aggregator (preserves exact neighbor counts!)
+        deg_off = adj_off.sum(dim=1, keepdim=True)
+        deg_norm = deg_off / deg_off.max().clamp_min(1.0)  # Exact map topological degree in [0.2, 1.0]
         self.register_buffer("a_norm", a_norm)
-        # Non-persistent static edge tables (224 directed borders, min_deg=1 -> zero checkpoint bloat)
+        # Non-persistent static topology buffers (zero checkpoint bloat, 100% backwards-compatible)
+        self.register_buffer("a_sum", a_sum, persistent=False)
+        self.register_buffer("deg_norm", deg_norm, persistent=False)
         self.register_buffer("edge_src", torch.tensor(edge_src, dtype=torch.long), persistent=False)
         self.register_buffer("edge_dst", torch.tensor(edge_dst, dtype=torch.long), persistent=False)
 
-        self.in_proj = nn.Linear(feat_dim, hidden_dim)
-        self.msg1 = nn.Linear(hidden_dim * 3, hidden_dim)
+        self.in_proj = nn.Linear(feat_dim * 2 + 1, hidden_dim)
+        self.msg1 = nn.Linear(hidden_dim * 4, hidden_dim)
         self.norm1 = nn.LayerNorm(hidden_dim)
-        self.msg2 = nn.Linear(hidden_dim * 3, feat_dim)
+        self.msg2 = nn.Linear(hidden_dim * 4, feat_dim)
         self.norm2 = nn.LayerNorm(feat_dim)
 
     def _max_neighbor(self, h: torch.Tensor) -> torch.Tensor:
@@ -163,14 +172,20 @@ class BoardGraphConv(nn.Module):
 
     def forward(self, cmat: torch.Tensor) -> torch.Tensor:
         # cmat: [B, 84, F] — torch.matmul broadcasts [84, 84] @ [B, 84, F] cleanly via cuBLAS strided GEMM
-        h = F.silu(self.in_proj(cmat))
+        a_sum_c = self.a_sum.to(dtype=cmat.dtype)
+        deg_f = self.deg_norm.to(dtype=cmat.dtype).unsqueeze(0).expand(cmat.shape[0], -1, -1)
+        cmat_in = torch.cat([cmat, deg_f, torch.matmul(a_sum_c, cmat)], dim=-1)
+        h = F.silu(self.in_proj(cmat_in))
         a_norm = self.a_norm.to(dtype=h.dtype)
+        a_sum_h = self.a_sum.to(dtype=h.dtype)
         nb1_mean = torch.matmul(a_norm, h)
         nb1_max = self._max_neighbor(h)
-        h = self.norm1(h + F.silu(self.msg1(torch.cat([h, nb1_mean, nb1_max], dim=-1))))
+        nb1_sum = torch.matmul(a_sum_h, h)
+        h = self.norm1(h + F.silu(self.msg1(torch.cat([h, nb1_mean, nb1_max, nb1_sum], dim=-1))))
         nb2_mean = torch.matmul(a_norm, h)
         nb2_max = self._max_neighbor(h)
-        out = self.norm2(cmat + self.msg2(torch.cat([h, nb2_mean, nb2_max], dim=-1)))
+        nb2_sum = torch.matmul(a_sum_h, h)
+        out = self.norm2(cmat + self.msg2(torch.cat([h, nb2_mean, nb2_max, nb2_sum], dim=-1)))
         return out
 
 
@@ -738,10 +753,14 @@ class TwilightStruggleLLMPolicy(nn.Module):
                 style_mean = old_w[:, 2 : old_w.shape[1]].mean(dim=1, keepdim=True) if old_w.shape[1] > 2 else old_w.mean(dim=1, keepdim=True)
                 expanded[:, old_w.shape[1] :] = style_mean
                 sd[opp_w_key] = expanded
-        # Zero-init expand `BoardGraphConv` msg1/msg2 weights ([*, 2H] -> [*, 3H]) for exact 0.0 bit-for-bit
-        # backwards compatibility when upgrading pre-max-neighbor checkpoints!
+        # Zero-init expand `BoardGraphConv` input/message weights (`in_proj: F -> 2F+1`,
+        # `msg1/msg2: 2H/3H -> 4H`) for exact 0.0 bit-for-bit backwards compatibility!
         named_params = dict(model.named_parameters())
-        for gnn_w_key in ("prefix_adapter.graph_conv.msg1.weight", "prefix_adapter.graph_conv.msg2.weight"):
+        for gnn_w_key in (
+            "prefix_adapter.graph_conv.in_proj.weight",
+            "prefix_adapter.graph_conv.msg1.weight",
+            "prefix_adapter.graph_conv.msg2.weight",
+        ):
             if gnn_w_key in sd and gnn_w_key in named_params:
                 old_w = sd[gnn_w_key]
                 target_w = named_params[gnn_w_key]

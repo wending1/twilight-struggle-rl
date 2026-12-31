@@ -115,8 +115,8 @@ _DECISION_KIND_INDEX = {
 
 
 def resolve_opp_bucket_idx(mode: str, style_key: str = "") -> int:
-    """Map rollout `(mode, style_key)` into canonical 0..5 critic opponent bucket."""
-    if mode == "self":
+    """Map rollout `(mode, style_key)` into canonical 0..7 critic opponent bucket."""
+    if mode in ("self", "explore_eps", "explore_temp"):
         return 0
     if mode == "league":
         return 1

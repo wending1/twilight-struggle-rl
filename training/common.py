@@ -2,12 +2,11 @@
 
 from __future__ import annotations
 
-from typing import List, Optional, Sequence, Tuple
+from typing import List, Optional, Tuple
 
 import torch
 import torch.nn.functional as F
 
-from encoding.action_space import ACT_OP_REALIGN, META_ACTION_OFFSET
 from engine.board import Side
 from engine.cards import NUM_CARDS
 from model.hf_policy import PolicyOutput, TwilightStruggleLLMPolicy
@@ -71,30 +70,93 @@ def supervised_step_loss(
     return loss
 
 
+STEP_KIND_CLEAN_TRAIN = 0
+STEP_KIND_EXPLORE_EPS = 1
+STEP_KIND_EXPLORE_TEMP = 2
+STEP_KIND_CLEAN_OPP_UNTRAINED = 3
+
+
+def tempered_masked_logits(logits: torch.Tensor, mask: torch.Tensor, temp: float) -> torch.Tensor:
+    if temp == 1.0:
+        return logits
+    shifted = logits - logits.masked_fill(~mask, -1e9).max(dim=-1, keepdim=True).values
+    return torch.where(mask, shifted / max(1e-4, float(temp)), torch.full_like(logits, -1e9))
+
+
+def sample_mixed_policy_actions(
+    masked_logits: torch.Tensor,
+    mask: torch.Tensor,
+    step_kind: Optional[torch.Tensor] = None,
+    rollout_temp: float = 1.0,
+    explore_eps: float = 0.01,
+    explore_temp: float = 1.25,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Sample actions for clean (`T=rollout_temp`), Option-A (`eps`), and Option-B (`T=explore_temp`) slots.
+
+    Always returns `old_logp = log pi_old(a | rollout_temp)` so PPO ratios start at exact 1.0,
+    while `step_kl` (`pkl`) is measured strictly on clean on-policy steps.
+    """
+    base_logits = tempered_masked_logits(masked_logits, mask, rollout_temp)
+    base_dist = torch.distributions.Categorical(logits=base_logits)
+    act_t = base_dist.sample()
+
+    if step_kind is not None:
+        if explore_temp != rollout_temp:
+            t_mask = step_kind == STEP_KIND_EXPLORE_TEMP
+            if bool(t_mask.any().item()):
+                t_logits = tempered_masked_logits(masked_logits[t_mask], mask[t_mask], explore_temp)
+                act_t[t_mask] = torch.distributions.Categorical(logits=t_logits).sample()
+        if explore_eps > 0.0:
+            e_mask = step_kind == STEP_KIND_EXPLORE_EPS
+            if bool(e_mask.any().item()):
+                e_idx = torch.nonzero(e_mask, as_tuple=False).squeeze(-1)
+                probe = torch.rand(e_idx.numel(), device=masked_logits.device) < float(explore_eps)
+                if bool(probe.any().item()):
+                    p_idx = e_idx[probe]
+                    act_t[p_idx] = torch.distributions.Categorical(probs=mask[p_idx].float()).sample()
+
+    logp_t = base_dist.log_prob(act_t)
+    return act_t, logp_t
+
+
 def assign_mirror_pair_modes(
     num_games: int,
     heuristic_frac: float,
     opp_frac: float,
     opp_label: str = "league",
+    explore_eps_frac: float = 0.0,
+    explore_temp_frac: float = 0.0,
 ) -> Tuple[List[str], List[Optional[Side]]]:
-    """Assign opponent modes per PAIRED mirror seed `(2p, 2p+1)` so US & USSR counts are strictly 50/50!
+    """Assign opponent/exploration modes per PAIRED mirror seed `(2p, 2p+1)` so US & USSR counts are strictly 50/50!
 
-    Fixes odd-fraction asymmetry (e.g., `heuristic_frac=0.05` or `0.25` previously producing
-    100% US / 0% USSR games against Heuristic).
+    Supported modes:
+      - `"self"`: both sides clean `T=1.0`, both sides trained.
+      - `"heuristic"` / `opp_label`: learner side clean `T=1.0` trained vs opponent.
+      - `"explore_eps"` / `"explore_temp"`: paired single-side explorer trained vs clean `T=1.0` current policy.
     """
     n_pairs = (num_games + 1) // 2
     n_heur_pairs = int(round(n_pairs * max(0.0, min(1.0, heuristic_frac))))
-    n_opp_pairs = int(round(n_pairs * max(0.0, min(1.0 - heuristic_frac, opp_frac))))
-    if n_heur_pairs + n_opp_pairs > n_pairs:
-        n_opp_pairs = max(0, n_pairs - n_heur_pairs)
+    rem_p = max(0, n_pairs - n_heur_pairs)
+    n_opp_pairs = min(rem_p, int(round(n_pairs * max(0.0, opp_frac))))
+    rem_p -= n_opp_pairs
+    n_eps_pairs = min(rem_p, int(round(n_pairs * max(0.0, explore_eps_frac))))
+    rem_p -= n_eps_pairs
+    n_temp_pairs = min(rem_p, int(round(n_pairs * max(0.0, explore_temp_frac))))
+    rem_p -= n_temp_pairs
+    n_self_pairs = rem_p
 
     # Interleave modes evenly across mirror pairs using Bresenham accumulators so every sub-wave
-    # and every worker gets a balanced mix of heuristic, league, and self-play games!
-    n_self_pairs = max(0, n_pairs - n_heur_pairs - n_opp_pairs)
-    rem = {"heuristic": n_heur_pairs, opp_label: n_opp_pairs, "self": n_self_pairs}
-    quota = {"heuristic": n_heur_pairs, opp_label: n_opp_pairs, "self": n_self_pairs}
-    err = {"heuristic": 0, opp_label: 0, "self": 0}
-    order = ("self", "heuristic", opp_label)
+    # and every worker gets a balanced mix of all active modes!
+    order = ("self", "heuristic", opp_label, "explore_eps", "explore_temp")
+    quota = {
+        "self": n_self_pairs,
+        "heuristic": n_heur_pairs,
+        opp_label: n_opp_pairs,
+        "explore_eps": n_eps_pairs,
+        "explore_temp": n_temp_pairs,
+    }
+    rem = dict(quota)
+    err = {k: 0 for k in order}
 
     modes: List[str] = []
     sides: List[Optional[Side]] = []
@@ -112,81 +174,3 @@ def assign_mirror_pair_modes(
             modes.append(mode)
             sides.append(None if mode == "self" else side)
     return modes, sides
-
-
-def assign_meta_explore_flags(
-    all_modes: Sequence[str],
-    meta_explore_frac: float,
-) -> List[bool]:
-    """Select an evenly spaced subset of mirror pairs `(2p, 2p+1)` for meta-decision exploration.
-
-    Prioritizes pure self-play pairs (`mode == "self"`) so league/heuristic games stay 100% pure
-    on-policy and US/USSR mirror balance is strictly preserved.
-    """
-    n = len(all_modes)
-    flags = [False] * n
-    frac = max(0.0, min(1.0, float(meta_explore_frac)))
-    if n == 0 or frac <= 0.0:
-        return flags
-
-    n_pairs = (n + 1) // 2
-    target_pairs = int(round(n_pairs * frac))
-    if target_pairs <= 0:
-        return flags
-
-    self_pairs = [p for p in range(n_pairs) if all_modes[2 * p] == "self"]
-    other_pairs = [p for p in range(n_pairs) if all_modes[2 * p] != "self"]
-
-    def _pick_evenly(cands: List[int], k: int) -> List[int]:
-        if k <= 0 or not cands:
-            return []
-        if k >= len(cands):
-            return list(cands)
-        m = len(cands)
-        return [cands[(i * m) // k] for i in range(k)]
-
-    chosen = _pick_evenly(self_pairs, min(target_pairs, len(self_pairs)))
-    if len(chosen) < target_pairs:
-        chosen.extend(_pick_evenly(other_pairs, target_pairs - len(chosen)))
-    for p in chosen:
-        flags[2 * p] = True
-        if 2 * p + 1 < n:
-            flags[2 * p + 1] = True
-    return flags
-
-
-def sample_rollout_actions(
-    beh_logits: torch.Tensor,
-    legal_mask: torch.Tensor,
-    is_explore_row: Optional[torch.Tensor] = None,
-    meta_explore_eps: float = 0.0,
-) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Sample rollout actions with optional ε-uniform floor strictly on `CHOOSE_PLAY_MODE` & `CHOOSE_OP_TYPE`.
-
-    Only rows with `is_explore_row == True` AND at least one legal action in `194..201`
-    (`ACT_MODE_*` / `ACT_OP_*`, strictly excluding cards, countries, YES/NO, and CONFIRM_DONE)
-    receive `(1 - eps) * pi + eps * U_legal`. Always returns the unmixed `pol_dist.log_prob(act)`
-    so resurrected extinct actions (e.g. Realignment or Wargames Event with `pi ~ 1e-5`) receive
-    full-strength `r = 1.0` epoch-0 PPO gradient instead of being crushed by `pi / mu ~ 1e-3`.
-    """
-    pol_dist = torch.distributions.Categorical(logits=beh_logits)
-    eps = max(0.0, min(0.5, float(meta_explore_eps)))
-    if eps > 0.0 and is_explore_row is not None and bool(is_explore_row.any()):
-        is_meta = legal_mask[:, META_ACTION_OFFSET : ACT_OP_REALIGN + 1].any(dim=-1)
-        legal_cnt = legal_mask.sum(dim=-1)
-        apply_mask = is_explore_row & is_meta & (legal_cnt >= 2)
-        if bool(apply_mask.any()):
-            probs = pol_dist.probs
-            legal_f = legal_mask.to(dtype=probs.dtype)
-            unif = legal_f / legal_f.sum(dim=-1, keepdim=True).clamp_min(1.0)
-            mixed_probs = torch.where(
-                apply_mask.unsqueeze(-1),
-                (1.0 - eps) * probs + eps * unif,
-                probs,
-            )
-            act_t = torch.distributions.Categorical(probs=mixed_probs).sample()
-            logp_t = pol_dist.log_prob(act_t)
-            return act_t, logp_t
-    act_t = pol_dist.sample()
-    logp_t = pol_dist.log_prob(act_t)
-    return act_t, logp_t

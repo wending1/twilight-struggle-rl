@@ -53,7 +53,15 @@ from model.heuristics import (
 )
 from model.hf_policy import TwilightStruggleLLMPolicy
 from model.inference import batched_policy_step, resolve_device
-from training.common import assign_meta_explore_flags, assign_mirror_pair_modes, sample_rollout_actions
+from training.common import (
+    STEP_KIND_CLEAN_OPP_UNTRAINED,
+    STEP_KIND_CLEAN_TRAIN,
+    STEP_KIND_EXPLORE_EPS,
+    STEP_KIND_EXPLORE_TEMP,
+    assign_mirror_pair_modes,
+    sample_mixed_policy_actions,
+    tempered_masked_logits,
+)
 from training.leaderboard import (
     _normalize_key,
     get_global_elo_map,
@@ -71,13 +79,6 @@ from training.rewards import (
     compute_action_blunder_penalty,
 )
 from training.rollout_pool import PingPongRolloutPool
-
-
-def _tempered_masked_logits(logits: torch.Tensor, mask: torch.Tensor, temp: float) -> torch.Tensor:
-    if temp == 1.0:
-        return logits
-    shifted = logits - logits.masked_fill(~mask, -1e9).max(dim=-1, keepdim=True).values
-    return torch.where(mask, shifted / max(1e-4, float(temp)), torch.full_like(logits, -1e9))
 
 
 def _eval_metrics_kwargs(ev_h: Dict[str, Any], ev_c: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
@@ -108,29 +109,42 @@ def _eval_metrics_kwargs(ev_h: Dict[str, Any], ev_c: Optional[Dict[str, Any]] = 
 
 
 def _normalize_advantages(
-    raw_advs: np.ndarray, is_us: np.ndarray, opp_buckets: Optional[np.ndarray]
+    raw_advs: np.ndarray,
+    is_us: np.ndarray,
+    opp_buckets: Optional[np.ndarray],
+    is_explore: Optional[np.ndarray] = None,
 ) -> np.ndarray:
-    """Per-(side, opponent_bucket) advantage normalization with 0.5*side_std floor."""
+    """Per-(side, opponent_bucket) advantage normalization anchored strictly on clean on-policy steps."""
     advs = raw_advs.copy()
+    clean_all = (~is_explore) if (is_explore is not None and len(is_explore) == len(raw_advs)) else np.ones(len(raw_advs), dtype=bool)
     for side_mask in (is_us, ~is_us):
         if side_mask.sum() <= 1:
             continue
-        side_std = float(advs[side_mask].std())
+        side_ref = side_mask & clean_all
+        if side_ref.sum() < 16:
+            side_ref = side_mask
+        side_std = float(advs[side_ref].std())
         std_floor = max(1e-8, 0.5 * side_std)
         if opp_buckets is not None:
             unhandled = side_mask.copy()
             for b_id in range(OPP_MODE_DIM):
                 cell = side_mask & (opp_buckets == b_id)
                 if cell.sum() >= 64:
-                    c_adv = advs[cell]
-                    advs[cell] = (c_adv - c_adv.mean()) / (max(float(c_adv.std()), std_floor) + 1e-8)
+                    c_ref = cell & clean_all
+                    if c_ref.sum() < 16:
+                        c_ref = cell
+                    ref_adv = advs[c_ref]
+                    advs[cell] = (advs[cell] - ref_adv.mean()) / (max(float(ref_adv.std()), std_floor) + 1e-8)
                     unhandled &= ~cell
             if unhandled.sum() > 1:
-                u_adv = advs[unhandled]
-                advs[unhandled] = (u_adv - u_adv.mean()) / (max(float(u_adv.std()), std_floor) + 1e-8)
+                u_ref = unhandled & clean_all
+                if u_ref.sum() < 16:
+                    u_ref = unhandled
+                ref_u = advs[u_ref]
+                advs[unhandled] = (advs[unhandled] - ref_u.mean()) / (max(float(ref_u.std()), std_floor) + 1e-8)
         else:
-            s_adv = advs[side_mask]
-            advs[side_mask] = (s_adv - s_adv.mean()) / (side_std + 1e-8)
+            ref_s = advs[side_ref]
+            advs[side_mask] = (advs[side_mask] - ref_s.mean()) / (side_std + 1e-8)
     return advs
 
 
@@ -154,8 +168,10 @@ def collect_league_rollouts(
     gae_lam: float = 0.994,
     style_weights: Optional[Dict[str, float]] = None,
     preserve_order: bool = True,
-    meta_explore_frac: float = 0.0,
-    meta_explore_eps: float = 0.05,
+    explore_eps_frac: float = 0.0,
+    explore_eps: float = 0.01,
+    explore_temp_frac: float = 0.0,
+    explore_temp: float = 1.25,
 ) -> Tuple[Dict[str, np.ndarray], Dict[str, Any]]:
     """Run batched GPU paired-mirror league rollouts & compute exact 2-player zero-sum GAE."""
     policy.eval()
@@ -169,7 +185,12 @@ def collect_league_rollouts(
         raise ValueError(f"Refusing to use strictly held-out benchmark '{HELDOUT_STYLE_BOT}' in training rollouts!")
 
     all_modes, all_sides = assign_mirror_pair_modes(
-        num_games, heuristic_frac=heuristic_frac, opp_frac=league_frac, opp_label="league"
+        num_games,
+        heuristic_frac=heuristic_frac,
+        opp_frac=league_frac,
+        opp_label="league",
+        explore_eps_frac=explore_eps_frac,
+        explore_temp_frac=explore_temp_frac,
     )
     # Assign style bots across paired mirror seeds using PFSP weights when provided (exact US/USSR mirror pairs!)
     n_heur_games = sum(1 for m in all_modes if m == "heuristic")
@@ -210,8 +231,6 @@ def collect_league_rollouts(
         else:
             all_style_keys.append("")
 
-    meta_explore_flags = assign_meta_explore_flags(all_modes, meta_explore_frac)
-    eff_meta_eps = float(meta_explore_eps) if meta_explore_frac > 0.0 else 0.0
     opp_model = league_opp_policy if league_opp_policy is not None else ref_policy
     if rollout_pool is not None:
         return rollout_pool.collect(
@@ -227,17 +246,16 @@ def collect_league_rollouts(
             rollout_temp=rollout_temp,
             compute_ref_kl=compute_ref_kl,
             reward_cfg=reward_cfg,
-            tempered_logits_fn=_tempered_masked_logits,
             gae_gamma=gae_gamma,
             gae_lam=gae_lam,
             preserve_order=preserve_order,
-            meta_explore_flags=meta_explore_flags,
-            meta_explore_eps=eff_meta_eps,
+            explore_eps=explore_eps,
+            explore_temp=explore_temp,
         )
 
     all_states, all_masks, all_hids, all_hsides = [], [], [], []
     all_actions, all_old_logp, all_ref_logp = [], [], []
-    all_returns, all_advs, all_extras, all_is_us = [], [], [], []
+    all_returns, all_advs, all_extras, all_is_us, all_is_explore = [], [], [], [], []
     all_rewards, all_traj_dones, all_opp_buckets = [], [], []
 
     stats: Dict[str, Any] = {
@@ -259,6 +277,10 @@ def collect_league_rollouts(
         "vs_style_wins": {},
         "vs_league_games": 0,
         "vs_league_wins": 0,
+        "exp_eps_games": 0,
+        "exp_eps_wins": 0,
+        "exp_temp_games": 0,
+        "exp_temp_wins": 0,
         "op_choices": 0,
         "realign_picks": 0,
         "reasons": Counter(),
@@ -268,7 +290,6 @@ def collect_league_rollouts(
     opp_model = league_opp_policy if league_opp_policy is not None else ref_policy
     games_started = 0
     while games_started < num_games:
-        batch_base = games_started
         n_batch = min(batch_envs, num_games - games_started)
         envs = [
             TwilightStruggleEnv(us_handicap=2, include_optional=True, seed=seed_offset + (games_started + i) // 2)
@@ -277,7 +298,6 @@ def collect_league_rollouts(
         env_modes = all_modes[games_started : games_started + n_batch]
         env_learner_side = all_sides[games_started : games_started + n_batch]
         env_style_keys = all_style_keys[games_started : games_started + n_batch]
-        env_meta_exp = meta_explore_flags[batch_base : batch_base + n_batch]
         games_started += n_batch
 
         trajs: List[Dict[Side, List[dict]]] = [{Side.US: [], Side.USSR: []} for _ in range(n_batch)]
@@ -312,10 +332,16 @@ def collect_league_rollouts(
                     continue
 
                 vec, m, pids, psides = encode_actor_obs(st, observer=side, legal_mask=mask, max_len=HIST_LEN)
+                if mode == "explore_eps":
+                    skind = STEP_KIND_EXPLORE_EPS if side == l_side else STEP_KIND_CLEAN_OPP_UNTRAINED
+                elif mode == "explore_temp":
+                    skind = STEP_KIND_EXPLORE_TEMP if side == l_side else STEP_KIND_CLEAN_OPP_UNTRAINED
+                else:
+                    skind = STEP_KIND_CLEAN_TRAIN
                 opp_b = resolve_opp_bucket_idx(mode, env_style_keys[i])
                 extra = vectorize_critic_extra(st, observer=side, opp_bucket_idx=opp_b)
                 phi_cur = board_potential(st, side)
-                item = (i, side, vec, m, pids, psides, extra, phi_cur)
+                item = (i, side, vec, m, pids, psides, extra, phi_cur, skind)
                 if mode == "league" and side != l_side:
                     opp_batch.append(item)
                 else:
@@ -329,28 +355,22 @@ def collect_league_rollouts(
                 h_t = torch.from_numpy(np.stack([x[4] for x in learner_batch]).astype(np.int64)).to(device, non_blocking=use_cuda)
                 sd_t = torch.from_numpy(np.stack([x[5] for x in learner_batch]).astype(np.int64)).to(device, non_blocking=use_cuda)
                 ex_t = torch.from_numpy(np.stack([x[6] for x in learner_batch])).to(device, non_blocking=use_cuda)
+                kind_t = torch.tensor([x[8] for x in learner_batch], dtype=torch.int8, device=device)
 
                 with torch.inference_mode():
                     with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
                         out = policy(s_t, m_t, h_t, sd_t, critic_extra=ex_t)
-                    beh_logits = _tempered_masked_logits(out.masked_logits.float(), m_t, rollout_temp)
-                    if eff_meta_eps > 0.0:
-                        exp_row_t = torch.tensor(
-                            [bool(env_meta_exp[x[0]]) for x in learner_batch],
-                            dtype=torch.bool,
-                            device=device,
-                        )
-                    else:
-                        exp_row_t = None
-                    act_t, logp_t = sample_rollout_actions(
-                        beh_logits,
+                    act_t, logp_t = sample_mixed_policy_actions(
+                        out.masked_logits.float(),
                         m_t,
-                        is_explore_row=exp_row_t,
-                        meta_explore_eps=eff_meta_eps,
+                        step_kind=kind_t,
+                        rollout_temp=rollout_temp,
+                        explore_eps=explore_eps,
+                        explore_temp=explore_temp,
                     )
-                    is_op_t = m_t[:, ACT_OP_INFLUENCE : ACT_OP_REALIGN + 1].any(dim=-1)
-                    stats["op_choices"] += int(is_op_t.sum().item())
-                    stats["realign_picks"] += int((is_op_t & (act_t == ACT_OP_REALIGN)).sum().item())
+                    is_clean_op_t = (kind_t == STEP_KIND_CLEAN_TRAIN) & m_t[:, ACT_OP_INFLUENCE : ACT_OP_REALIGN + 1].any(dim=-1)
+                    stats["op_choices"] += int(is_clean_op_t.sum().item())
+                    stats["realign_picks"] += int((is_clean_op_t & (act_t == ACT_OP_REALIGN)).sum().item())
                     if compute_ref_kl:
                         # Store full 224-action ref log-probs in fp16 (~44 MB / 100k steps) for EXACT analytical KL!
                         with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
@@ -367,25 +387,27 @@ def collect_league_rollouts(
                 rlogp_np = ref_log_probs_t.cpu().numpy() if ref_log_probs_t is not None else None
                 vals_np = out.value.float().cpu().numpy()
 
-                for k, (i, side, vec, m, pids, psides, extra, phi_cur) in enumerate(learner_batch):
+                for k, (i, side, vec, m, pids, psides, extra, phi_cur, skind) in enumerate(learner_batch):
                     a = int(acts_np[k])
                     assert m[a]
-                    blunder_pen = compute_action_blunder_penalty(envs[i].state, a, side, cfg=reward_cfg)
-                    trajs[i][side].append(
-                        {
-                            "state": vec,
-                            "mask": m,
-                            "h_ids": pids,
-                            "h_sides": psides,
-                            "action": a,
-                            "logp": float(logp_np[k]),
-                            "ref_logp": rlogp_np[k] if rlogp_np is not None else None,
-                            "value": float(vals_np[k]),
-                            "phi": float(phi_cur),
-                            "blunder": float(blunder_pen),
-                            "extra": extra,
-                        }
-                    )
+                    if skind != STEP_KIND_CLEAN_OPP_UNTRAINED:
+                        blunder_pen = compute_action_blunder_penalty(envs[i].state, a, side, cfg=reward_cfg)
+                        trajs[i][side].append(
+                            {
+                                "state": vec,
+                                "mask": m,
+                                "h_ids": pids,
+                                "h_sides": psides,
+                                "action": a,
+                                "logp": float(logp_np[k]),
+                                "ref_logp": rlogp_np[k] if rlogp_np is not None else None,
+                                "value": float(vals_np[k]),
+                                "phi": float(phi_cur),
+                                "blunder": float(blunder_pen),
+                                "extra": extra,
+                                "is_explore": skind in (STEP_KIND_EXPLORE_EPS, STEP_KIND_EXPLORE_TEMP),
+                            }
+                        )
                     envs[i].step(a)
 
             if opp_batch:
@@ -446,6 +468,14 @@ def collect_league_rollouts(
                 stats["vs_league_games"] += 1
                 if st.winner == l_side:
                     stats["vs_league_wins"] += 1
+            elif mode == "explore_eps" and l_side is not None:
+                stats["exp_eps_games"] += 1
+                if st.winner == l_side:
+                    stats["exp_eps_wins"] += 1
+            elif mode == "explore_temp" and l_side is not None:
+                stats["exp_temp_games"] += 1
+                if st.winner == l_side:
+                    stats["exp_temp_wins"] += 1
 
             for side in sides_to_train:
                 if side is None:
@@ -489,6 +519,7 @@ def collect_league_rollouts(
                     all_opp_buckets.append(opp_b)
                     all_extras.append(rec["extra"])
                     all_is_us.append(side == Side.US)
+                    all_is_explore.append(bool(rec.get("is_explore", False)))
 
     batch = {
         "states": np.asarray(all_states, dtype=np.float32),
@@ -505,6 +536,7 @@ def collect_league_rollouts(
         "opp_buckets": np.asarray(all_opp_buckets, dtype=np.int8),
         "extras": np.asarray(all_extras, dtype=np.float32),
         "is_us": np.asarray(all_is_us, dtype=bool),
+        "is_explore": np.asarray(all_is_explore, dtype=bool),
     }
     return batch, stats
 
@@ -679,7 +711,7 @@ def train_ppo(
     lr_peak_decay: float = 0.78,
     lr_floor_decay: float = 0.90,
     lr_min_floor: float = 1.0e-5,
-    critic_lr_mult: float = 2.0,
+    critic_lr_mult: float = 1.0,
     kl_coef: float = 0.0025,
     target_kl: float = 0.06,
     ent_coef: float = 0.0010,
@@ -691,6 +723,10 @@ def train_ppo(
     rolling_kl: bool = True,
     heuristic_frac: float = 0.12,
     league_frac: float = 0.18,
+    explore_eps_frac: float = 0.0,
+    explore_eps: float = 0.01,
+    explore_temp_frac: float = 0.0,
+    explore_temp: float = 1.25,
     rollout_heur: str = "train_styles",
     eval_anchor: str = HELDOUT_STYLE_BOT,
     pbrs_start: float = 0.80,
@@ -707,8 +743,6 @@ def train_ppo(
     rollout_workers: int = 8,
     gae_gamma: float = 1.0,
     gae_lam: float = 0.994,
-    meta_explore_frac: float = 0.0,
-    meta_explore_eps: float = 0.05,
     on_progress: Optional[Callable[[int], None]] = None,
 ) -> str:
     device = resolve_device()
@@ -724,7 +758,7 @@ def train_ppo(
     eff_mb = minibatch_size * g_accum
     final_lr = lr_end if lr_end is not None else (lr * 0.2)
     final_ent = ent_coef_end if ent_coef_end is not None else ent_coef
-    self_frac = max(0.0, 1.0 - heuristic_frac - league_frac)
+    self_frac = max(0.0, 1.0 - heuristic_frac - league_frac - explore_eps_frac - explore_temp_frac)
 
     learner_init = latest_path if (latest_path and Path(latest_path).exists()) else init_ckpt
     champ_init = out_path if Path(out_path).exists() else init_ckpt
@@ -733,15 +767,19 @@ def train_ppo(
         if lr_period_iters > 0
         else f"cosine(w={warmup_iters},critic={critic_lr_mult:.1f}x)"
     )
-    meta_exp_tag = f" | meta_exp={meta_explore_frac:.0%}@{meta_explore_eps:.2f}" if meta_explore_frac > 0.0 else ""
+    exp_tag = ""
+    if explore_eps_frac > 0.0:
+        exp_tag += f"/eps:{explore_eps_frac:.0%}@{explore_eps:.3f}"
+    if explore_temp_frac > 0.0:
+        exp_tag += f"/temp:{explore_temp_frac:.0%}@{explore_temp:.2f}"
     print(
         f"[League PPO] LearnerInit={learner_init} (Champ={champ_init}) | iters={iterations} | games/iter={games_per_iter} "
         f"(batch_envs={batch_envs}, workers={rollout_workers}) | mb={minibatch_size}x{g_accum}={eff_mb} | "
-        f"mix=self:{self_frac:.0%}/league:{league_frac:.0%}/{rollout_heur}:{heuristic_frac:.0%} | "
+        f"mix=self:{self_frac:.0%}/league:{league_frac:.0%}{exp_tag}/{rollout_heur}:{heuristic_frac:.0%} | "
         f"eval_anchor={eval_anchor} | lr={lr:.2e}->{final_lr:.2e}[{lr_sched_tag}] | "
         f"ent={ent_coef:.4f}->{final_ent:.4f}(hinge={ent_target:.2f}) | gae=({gae_gamma:.3f},{gae_lam:.3f}) | "
         f"kl={kl_coef:.4f} | clip=[{1.0-clip_low:.2f},{1.0+clip_high:.2f}] | "
-        f"temp={rollout_temp:.2f} | target_kl={target_kl}{meta_exp_tag}"
+        f"temp={rollout_temp:.2f} | target_kl={target_kl}"
     )
     policy, _ = TwilightStruggleLLMPolicy.load_checkpoint(learner_init, device=device)
     # Enforce true FP32 master weights on Full-RL & Full-FT HF models so AdamW never suffers bf16 ULP stagnation!
@@ -853,12 +891,22 @@ def train_ppo(
     if resumed_optim and lr_period_iters <= 0:
         # In single-wave mode, skip cold-start warmup dip; in periodic mode, keep gentle 5-iter ramp!
         warmup_iters = 0
+    COLD_ADAM_WARMUP_STEPS = 150
+    cold_adam_step = 0
+    if resumed_optim:
+        saved_steps = [
+            int(st_p["step"].item()) if isinstance(st_p.get("step"), torch.Tensor) else int(st_p.get("step", 0))
+            for st_p in optimizer.state.values()
+            if isinstance(st_p, dict) and "step" in st_p
+        ]
+        cold_adam_step = min(COLD_ADAM_WARMUP_STEPS, min(saved_steps)) if saved_steps else COLD_ADAM_WARMUP_STEPS
     actor_m = sum(p.numel() for g in param_groups if float(g.get("lr_mult", 1.0)) == 1.0 for p in g["params"]) / 1e6
     critic_m = sum(p.numel() for g in param_groups if float(g.get("lr_mult", 1.0)) != 1.0 for p in g["params"]) / 1e6
+    cold_tag = f", cold_warmup={cold_adam_step}/{COLD_ADAM_WARMUP_STEPS}" if cold_adam_step < COLD_ADAM_WARMUP_STEPS else ""
     print(
         f"[League PPO] Master weights: {trainable_params[0].dtype} | AdamW fused={use_fused} "
         f"(actor+backbone={actor_m:.1f}M@1.0x, critic+belief={critic_m:.2f}M@{critic_lr_mult:.1f}x, "
-        f"groups={len(param_groups)}, resumed_optim={resumed_optim}) | "
+        f"groups={len(param_groups)}, resumed_optim={resumed_optim}{cold_tag}) | "
         f"AMP bf16={device.type == 'cuda' and torch.cuda.is_bf16_supported()}"
     )
 
@@ -1059,25 +1107,8 @@ def train_ppo(
             return str(league_paths[0])
         return str(league_paths[int(rng.integers(0, len(league_paths)))])
 
-    def _adaptive_heur_frac(champ_entry: Dict[str, Any]) -> float:
-        """Auto-scale heuristic share down once Champion beats all v4 train styles AND heldout_gm comfortably."""
-        base_h = float(heuristic_frac)
-        if base_h <= 0.05:
-            return base_h
-        ho = champ_entry.get("vs_heldout_wr")
-        smap = champ_entry.get("vs_style_map") or {}
-        if ho is None or len(smap) < len(TRAIN_STYLE_BOTS):
-            return base_h
-        min_st = min(float(smap[sb]) for sb in TRAIN_STYLE_BOTS if sb in smap) if all(sb in smap for sb in TRAIN_STYLE_BOTS) else 0.0
-        if float(ho) >= 58.0 and min_st >= 55.0:
-            return 0.05
-        if float(ho) >= 50.0 and min_st >= 50.0:
-            return min(base_h, 0.15)
-        return base_h
-
-    cur_heur_frac = _adaptive_heur_frac((load_leaderboard().get("checkpoints") or {}).get(out_norm) or {})
+    cur_heur_frac = float(heuristic_frac)
     last_rollback_ts = float(load_leaderboard().get("rollback_requested_at") or 0.0)
-    ema_h_wr: Optional[float] = None
     cached_opp_path: Optional[str] = None
     cached_opp_model: Optional[TwilightStruggleLLMPolicy] = None
     rollout_reward_cfg = RewardConfig(pbrs_gamma=float(gae_gamma))
@@ -1104,11 +1135,7 @@ def train_ppo(
                         if async_eval_proc is not None and async_eval_proc.poll() is not None:
                             async_eval_proc = None
                         league_paths = _competitive_league_pool(best_elo)
-                        new_hf = _adaptive_heur_frac(c_sync)
-                        if abs(new_hf - cur_heur_frac) > 1e-6:
-                            print(f"  [Auto-Curriculum] Champion vs heldout={c_sync.get('vs_heldout_wr')}% & styles={c_sync.get('vs_style_map')} -> heur_frac {cur_heur_frac:.0%} -> {new_hf:.0%}")
-                            cur_heur_frac = new_hf
-                        print(f"  [Async Sync] Hot-reloaded promoted Champion ({champ_source_key}, Elo={best_elo:.0f}, pool={len(league_paths)}, heur={cur_heur_frac:.0%})")
+                        print(f"  [Async Sync] Hot-reloaded promoted Champion ({champ_source_key}, Elo={best_elo:.0f}, pool={len(league_paths)})")
                     except Exception as exc:
                         print(f"  [Async Sync Warn] Deferred champion reload: {exc}")
                 elif async_eval_proc is not None and async_eval_proc.poll() is not None:
@@ -1135,6 +1162,7 @@ def train_ppo(
                             if actor_infer_policy is not policy:
                                 actor_infer_policy.sync_rollout_shadow_from(policy)
                             optimizer.state.clear()
+                            cold_adam_step = 0
                             if latest_path:
                                 policy.save_checkpoint(
                                     latest_path,
@@ -1148,10 +1176,6 @@ def train_ppo(
                             )
                         except Exception as exc:
                             print(f"  [Drift Guard Warn] Rollback failed: {exc}")
-                    new_hf = _adaptive_heur_frac(c_sync)
-                    if abs(new_hf - cur_heur_frac) > 1e-6:
-                        print(f"  [Auto-Curriculum] Champion vs heldout={c_sync.get('vs_heldout_wr')}% & styles={c_sync.get('vs_style_map')} -> heur_frac {cur_heur_frac:.0%} -> {new_hf:.0%}")
-                        cur_heur_frac = new_hf
 
             t0 = time.time()
             cur_lr, cur_p_num, cur_p_it, cur_p_len = _lr_info_for_iter(it)
@@ -1211,16 +1235,20 @@ def train_ppo(
                 gae_lam=gae_lam,
                 style_weights=cur_style_weights,
                 preserve_order=False,
-                meta_explore_frac=meta_explore_frac,
-                meta_explore_eps=meta_explore_eps,
+                explore_eps_frac=explore_eps_frac,
+                explore_eps=explore_eps,
+                explore_temp_frac=explore_temp_frac,
+                explore_temp=explore_temp,
             )
             cum_games += stats["games"]
             t_roll = time.time() - t0
-            if stats["vs_heuristic_games"] > 0:
-                iter_h_wr = 100.0 * stats["vs_heuristic_wins"] / stats["vs_heuristic_games"]
-                ema_h_wr = iter_h_wr if ema_h_wr is None else (0.7 * ema_h_wr + 0.3 * iter_h_wr)
 
-            advs = _normalize_advantages(batch["advs"], batch["is_us"], batch.get("opp_buckets"))
+            is_explore_np = batch.get("is_explore")
+            if is_explore_np is None:
+                is_explore_np = np.zeros(len(batch["actions"]), dtype=bool)
+            # True out-of-sample pre-update Critic MSE: ret - v_roll == raw GAE adv!
+            pre_vf_mse = float(np.mean(np.square(batch["advs"], dtype=np.float64))) if len(batch["advs"]) else 0.0
+            advs = _normalize_advantages(batch["advs"], batch["is_us"], batch.get("opp_buckets"), is_explore=is_explore_np)
 
             n = len(batch["actions"])
             # Keep large ~2.5 GB observation tensors in CPU RAM & stream microbatches cleanly to GPU
@@ -1234,6 +1262,7 @@ def train_ppo(
             ret_all = torch.from_numpy(batch["returns"])
             adv_all = torch.from_numpy(advs)
             ex_all = torch.from_numpy(batch["extras"])
+            exp_all = torch.from_numpy(is_explore_np).bool()
             del batch
 
             policy.train()
@@ -1274,6 +1303,7 @@ def train_ppo(
                         "ret": torch.empty((pin_cap,), dtype=ret_all.dtype, pin_memory=True),
                         "adv": torch.empty((pin_cap,), dtype=adv_all.dtype, pin_memory=True),
                         "ex": torch.empty((pin_cap, ex_all.shape[1]), dtype=ex_all.dtype, pin_memory=True),
+                        "exp": torch.empty((pin_cap,), dtype=exp_all.dtype, pin_memory=True),
                         "ref": (
                             torch.empty((pin_cap, ref_lp_all.shape[1]), dtype=ref_lp_all.dtype, pin_memory=True)
                             if ref_lp_all is not None
@@ -1287,7 +1317,7 @@ def train_ppo(
                     return (
                         s_all[idx_cpu], m_all[idx_cpu], h_all[idx_cpu], sd_all[idx_cpu],
                         a_all[idx_cpu], old_lp_all[idx_cpu],
-                        ret_all[idx_cpu], adv_all[idx_cpu], ex_all[idx_cpu],
+                        ret_all[idx_cpu], adv_all[idx_cpu], ex_all[idx_cpu], exp_all[idx_cpu],
                         ref_lp_all[idx_cpu] if ref_lp_all is not None else None,
                     )
                 h2d_stream.synchronize()
@@ -1296,6 +1326,7 @@ def train_ppo(
                     ps["s"] is not None and ps["m"] is not None and ps["h"] is not None
                     and ps["sd"] is not None and ps["a"] is not None and ps["lp"] is not None
                     and ps["ret"] is not None and ps["adv"] is not None and ps["ex"] is not None
+                    and ps["exp"] is not None
                 )
                 torch.index_select(s_all, 0, idx_cpu, out=ps["s"][:k_len])
                 torch.index_select(m_all, 0, idx_cpu, out=ps["m"][:k_len])
@@ -1306,6 +1337,7 @@ def train_ppo(
                 torch.index_select(ret_all, 0, idx_cpu, out=ps["ret"][:k_len])
                 torch.index_select(adv_all, 0, idx_cpu, out=ps["adv"][:k_len])
                 torch.index_select(ex_all, 0, idx_cpu, out=ps["ex"][:k_len])
+                torch.index_select(exp_all, 0, idx_cpu, out=ps["exp"][:k_len])
                 if ref_lp_all is not None and ps["ref"] is not None:
                     torch.index_select(ref_lp_all, 0, idx_cpu, out=ps["ref"][:k_len])
                 with torch.cuda.stream(h2d_stream):
@@ -1318,12 +1350,13 @@ def train_ppo(
                     g_ret = ps["ret"][:k_len].to(device, non_blocking=True)
                     g_adv = ps["adv"][:k_len].to(device, non_blocking=True)
                     g_ex = ps["ex"][:k_len].to(device, non_blocking=True)
+                    g_exp = ps["exp"][:k_len].to(device, non_blocking=True)
                     g_ref = (
                         ps["ref"][:k_len].to(device, non_blocking=True)
                         if (ref_lp_all is not None and ps["ref"] is not None)
                         else None
                     )
-                return g_s, g_m, g_h, g_sd, g_a, g_lp, g_ret, g_adv, g_ex, g_ref
+                return g_s, g_m, g_h, g_sd, g_a, g_lp, g_ret, g_adv, g_ex, g_exp, g_ref
 
             vf_sum = torch.zeros((), device=device)
             kl_sum = torch.zeros((), device=device)
@@ -1331,6 +1364,7 @@ def train_ppo(
             ent_sum = torch.zeros((), device=device)
             clip_sum = torch.zeros((), device=device)
             total_samples = 0
+            clean_samples = 0
             ep_kls: List[float] = []
 
             for macro_idx in macro_groups:
@@ -1347,16 +1381,16 @@ def train_ppo(
 
                 optimizer.zero_grad(set_to_none=True)
                 group_skl = torch.zeros((), device=device)
-                group_counted = 0
+                group_clean_counted = 0
 
                 staged_next = _stage_microbatch(sub_slices[0], 0)
                 for mb_i, idx in enumerate(sub_slices):
                     mb_n = len(idx)
-                    s_t, m_t, h_t, sd_t, a_t, old_lp, ret_t, adv_t, ex_t, ref_t = staged_next
+                    s_t, m_t, h_t, sd_t, a_t, old_lp, ret_t, adv_t, ex_t, exp_t, ref_t = staged_next
                     if use_cuda and h2d_stream is not None:
                         cur_stream = torch.cuda.current_stream(device)
                         cur_stream.wait_stream(h2d_stream)
-                        for _ten in (s_t, m_t, h_t, sd_t, a_t, old_lp, ret_t, adv_t, ex_t, ref_t):
+                        for _ten in (s_t, m_t, h_t, sd_t, a_t, old_lp, ret_t, adv_t, ex_t, exp_t, ref_t):
                             if _ten is not None:
                                 _ten.record_stream(cur_stream)
                     # Prefetch microbatch mb_i + 1 asynchronously into alternate pinned slot while GPU computes!
@@ -1366,7 +1400,7 @@ def train_ppo(
                         staged_next = ()
 
                     out = policy(s_t, m_t, h_t, sd_t, critic_extra=ex_t)
-                    beh_logits = _tempered_masked_logits(out.masked_logits, m_t, rollout_temp)
+                    beh_logits = tempered_masked_logits(out.masked_logits, m_t, rollout_temp)
                     beh_dist = torch.distributions.Categorical(logits=beh_logits)
                     new_lp = beh_dist.log_prob(a_t)
 
@@ -1388,7 +1422,9 @@ def train_ppo(
                     else:
                         ref_kl = torch.zeros((), device=device)
 
-                    log_ratio = torch.clamp(new_lp - old_lp, -20.0, 20.0)
+                    # Cap log_ratio upper tail at +4.0 (ratio <= 54.6) to prevent million-x overflow on rare
+                    # exploration probes WITHOUT muting real negative-advantage DEFCON-1 corrections at ratio 3..50!
+                    log_ratio = torch.clamp(new_lp - old_lp, -20.0, 4.0)
                     ratio = torch.exp(log_ratio)
                     lo_c, hi_c = 1.0 - clip_low, 1.0 + clip_high
                     surr1 = ratio * adv_t
@@ -1397,6 +1433,7 @@ def train_ppo(
                     clip_frac = (((adv_t > 0.0) & (ratio > hi_c)) | ((adv_t < 0.0) & (ratio < lo_c))).float().mean()
 
                     vf_loss = F.mse_loss(out.value, ret_t)
+
                     unseen_cards = (
                         s_t[:, SCHEMA.cards_slice].view(mb_n, NUM_CARDS, CARD_FEAT_DIM)[:, :, 5] > 0.5
                     ).float()
@@ -1404,35 +1441,45 @@ def train_ppo(
                         out.opp_hand_logits, ex_t[:, :NUM_CARDS], reduction="none"
                     )
                     b_loss = (b_elem * unseen_cards).sum() / unseen_cards.sum().clamp_min(1.0)
-                    step_kl = ((ratio - 1.0) - log_ratio).mean()
+                    # Schulman k3 KL only equals D_KL(pi_old || pi_theta) when a ~ pi_old -> measure strictly on ~exp_t!
+                    kl_f = (~exp_t).float()
+                    mb_clean_n = int(kl_f.sum().item())
+                    skl_elem = (ratio - 1.0) - log_ratio
+                    skl_clean_sum = (skl_elem * kl_f).sum()
 
                     loss = pg_loss + 0.5 * vf_loss + 0.1 * b_loss + kl_coef * ref_kl - cur_ent_coef * hinged_entropy
                     (loss * (mb_n / actual_group_samples)).backward()
 
                     vf_sum += vf_loss.detach() * mb_n
                     kl_sum += ref_kl.detach() * mb_n
-                    skl_det = step_kl.detach()
-                    skl_sum += skl_det * mb_n
-                    group_skl += skl_det * mb_n
+                    skl_det = skl_clean_sum.detach()
+                    skl_sum += skl_det
+                    group_skl += skl_det
                     ent_sum += entropy.detach() * mb_n
                     clip_sum += clip_frac.detach() * mb_n
                     total_samples += mb_n
-                    group_counted += mb_n
+                    clean_samples += mb_clean_n
+                    group_clean_counted += mb_clean_n
 
                     # Free microbatch tensors BEFORE launching the next microbatch forward pass!
                     del (
-                        s_t, m_t, h_t, sd_t, a_t, old_lp, ret_t, adv_t, ex_t, ref_t,
+                        s_t, m_t, h_t, sd_t, a_t, old_lp, ret_t, adv_t, ex_t, exp_t, ref_t,
                         out, beh_logits, beh_dist, new_lp, log_probs_t1, probs_t1,
                         raw_ent_vec, max_ent_vec, state_cap, hinged_entropy, entropy,
                         ref_kl, log_ratio, ratio, surr1, surr2, pg_loss, clip_frac,
-                        vf_loss, unseen_cards, b_elem, b_loss, step_kl, loss,
+                        vf_loss, kl_f, unseen_cards, b_elem, b_loss, skl_elem, skl_clean_sum, loss,
                     )
 
+                if cold_adam_step < COLD_ADAM_WARMUP_STEPS:
+                    cold_adam_step += 1
+                    cold_scale = cold_adam_step / float(COLD_ADAM_WARMUP_STEPS)
+                    for pg in optimizer.param_groups:
+                        pg["lr"] = cur_lr * float(pg.get("lr_mult", 1.0)) * cold_scale
                 torch.nn.utils.clip_grad_norm_(trainable_params, 1.0)
                 optimizer.step()
 
-                if target_kl > 0.0:
-                    ep_kls.append(float((group_skl / max(1.0, float(group_counted))).item()))
+                if target_kl > 0.0 and group_clean_counted > 0:
+                    ep_kls.append(float((group_skl / float(group_clean_counted)).item()))
                     win = min(len(ep_kls), 4)
                     if win >= 2 and float(np.mean(ep_kls[-win:])) > target_kl:
                         early_stopped = True
@@ -1449,7 +1496,7 @@ def train_ppo(
             # Free ~2.5 GB CPU rollout tensors immediately before checkpoint IO & next rollout!
             del (
                 s_all, m_all, h_all, sd_all, a_all, old_lp_all, ref_lp_all,
-                ret_all, adv_all, ex_all, perm, macro_groups, pin_slots,
+                ret_all, adv_all, ex_all, exp_all, perm, macro_groups, pin_slots,
             )
 
             # Persist atomic learner + optimizer state every iteration BEFORE advancing campaign_state
@@ -1494,27 +1541,36 @@ def train_ppo(
             roll_reasons = dict(stats["reasons"])
             roll_stop_reasons = dict(stats["stop_reasons"])
             denom = float(max(1, total_samples))
+            clean_denom = float(max(1, clean_samples))
             mean_vf = float((vf_sum / denom).item())
             mean_kl = float((kl_sum / denom).item())
-            mean_step_kl = float((skl_sum / denom).item())
+            mean_step_kl = float((skl_sum / clean_denom).item())
             chart_kl = mean_kl if use_ref_kl else mean_step_kl
             mean_ent = float((ent_sum / denom).item())
             mean_clip = 100.0 * float((clip_sum / denom).item())
-            cur_self_frac = max(0.0, 1.0 - cur_heur_frac - league_frac)
+            cur_self_frac = max(0.0, 1.0 - cur_heur_frac - league_frac - explore_eps_frac - explore_temp_frac)
+            exp_parts: List[str] = []
+            if stats.get("exp_eps_games", 0) > 0:
+                exp_parts.append(f"eps:{100.0 * stats['exp_eps_wins'] / stats['exp_eps_games']:.0f}%")
+            if stats.get("exp_temp_games", 0) > 0:
+                exp_parts.append(f"T{explore_temp:.2f}:{100.0 * stats['exp_temp_wins'] / stats['exp_temp_games']:.0f}%")
+            exp_log = f" exp=({','.join(exp_parts)})" if exp_parts else ""
+            eff_end_lr = cur_lr * (cold_adam_step / float(COLD_ADAM_WARMUP_STEPS)) if cold_adam_step < COLD_ADAM_WARMUP_STEPS else cur_lr
+            cold_lr_tag = f",cold={cold_adam_step}/{COLD_ADAM_WARMUP_STEPS}" if cold_adam_step < COLD_ADAM_WARMUP_STEPS else ""
             lr_log = (
-                f"lr={cur_lr:.2e}(c={cur_lr*critic_lr_mult:.2e},P{cur_p_num}:{cur_p_it}/{cur_p_len})"
+                f"lr={eff_end_lr:.2e}(c={eff_end_lr*critic_lr_mult:.2e},P{cur_p_num}:{cur_p_it}/{cur_p_len}{cold_lr_tag})"
                 if lr_period_iters > 0
-                else f"lr={cur_lr:.1e}"
+                else f"lr={eff_end_lr:.1e}"
             )
             realign_pct = 100.0 * stats.get("realign_picks", 0) / max(1, stats.get("op_choices", 0))
             print(
                 f"[PPO Iter {it:2d}/{iterations}] ({time.time()-t0:.1f}s, roll={t_roll:.1f}s) "
                 f"steps={n:,} {lr_log}{peak_vram_str}{' [KL-stop]' if early_stopped else ''} | "
-                f"opp={opp_label}(pool={len(league_paths)}) roll_h={h_wr_txt}{styles_log} roll_lg={lg_wr_txt} (US {roll_us_wr:.0f}%/SU {roll_ussr_wr:.0f}%) "
+                f"opp={opp_label}(pool={len(league_paths)}) roll_h={h_wr_txt}{styles_log} roll_lg={lg_wr_txt}{exp_log} (US {roll_us_wr:.0f}%/SU {roll_ussr_wr:.0f}%) "
                 f"turn={avg_turn:.1f} sp=({avg_space_us:.1f}/{avg_space_ussr:.1f}) "
                 f"milLost=({avg_milops_us:.1f}/{avg_milops_ussr:.1f}) realign={realign_pct:.1f}% "
                 f"d1={defcon_pct:.0f}% (unforced={unforced_d1_pct:.0f}%, trap={forced_d1_pct:.0f}%) hs={held_pct:.0f}% | "
-                f"stops={roll_stop_reasons} | vf={mean_vf:.3f} pkl={mean_step_kl:.4f} rkl={mean_kl:.4f} ent={mean_ent:.3f} clip={mean_clip:.1f}%"
+                f"stops={roll_stop_reasons} | vf={mean_vf:.3f}(vf0={pre_vf_mse:.3f}) pkl={mean_step_kl:.4f} rkl={mean_kl:.4f} ent={mean_ent:.3f} clip={mean_clip:.1f}%"
             )
             roll_summary = {
                 "games": stats["games"],
@@ -1754,6 +1810,10 @@ def main() -> None:
     parser.add_argument("--rollout-temp", type=float, default=1.22)
     parser.add_argument("--heuristic-frac", type=float, default=0.12)
     parser.add_argument("--league-frac", type=float, default=0.18)
+    parser.add_argument("--explore-eps-frac", type=float, default=0.0, help="Fraction of games as paired single-side uniform-eps explorer vs clean self-play")
+    parser.add_argument("--explore-eps", type=float, default=0.01, help="Uniform legal-action mixing prob on explore-eps lane")
+    parser.add_argument("--explore-temp-frac", type=float, default=0.0, help="Fraction of games as paired single-side mild-temp explorer vs clean self-play")
+    parser.add_argument("--explore-temp", type=float, default=1.25, help="Sampling temperature on explore-temp lane")
     parser.add_argument("--rollout-heur", type=str, default="train_styles", choices=["train_styles", "heuristic", "heuristic_v2"] + list(TRAIN_STYLE_BOTS))
     parser.add_argument("--eval-anchor", type=str, default=HELDOUT_STYLE_BOT, choices=[HELDOUT_STYLE_BOT, "heuristic", "heuristic_v2"])
     parser.add_argument("--pbrs-start", type=float, default=0.80)
@@ -1764,8 +1824,6 @@ def main() -> None:
     parser.add_argument("--eval-pairs", type=int, default=15)
     parser.add_argument("--async-cpu-eval", action="store_true", help="Run Arena Gates in a background CPU process so GPU never stalls")
     parser.add_argument("--rollout-workers", type=int, default=8, help="Persistent CPU workers for Ping-Pong double-buffered rollouts (0/1 = single-process)")
-    parser.add_argument("--meta-explore-frac", type=float, default=0.0, help="Fraction of rollout games with epsilon-floor exploration on CHOOSE_OP_TYPE & CHOOSE_PLAY_MODE")
-    parser.add_argument("--meta-explore-eps", type=float, default=0.05, help="Uniform mixing epsilon on meta-decisions inside explorer games")
     parser.add_argument("--out", type=str, default="checkpoints/rl_champion.pt")
     args = parser.parse_args()
     train_ppo(
@@ -1787,6 +1845,10 @@ def main() -> None:
         rolling_kl=not args.no_rolling_kl,
         heuristic_frac=args.heuristic_frac,
         league_frac=args.league_frac,
+        explore_eps_frac=args.explore_eps_frac,
+        explore_eps=args.explore_eps,
+        explore_temp_frac=args.explore_temp_frac,
+        explore_temp=args.explore_temp,
         rollout_heur=args.rollout_heur,
         eval_anchor=args.eval_anchor,
         pbrs_start=args.pbrs_start,
@@ -1796,8 +1858,6 @@ def main() -> None:
         eval_pairs=args.eval_pairs,
         async_cpu_eval=args.async_cpu_eval,
         rollout_workers=args.rollout_workers,
-        meta_explore_frac=args.meta_explore_frac,
-        meta_explore_eps=args.meta_explore_eps,
         out_path=args.out,
     )
 
