@@ -25,53 +25,15 @@ from engine.board import COUNTRIES, COUNTRY_BY_NAME, SE_ASIA_COUNTRIES, Region, 
 from engine.fsm import TwilightStruggleEnv
 from engine.rules import get_country_controller, is_battleground
 from engine.state import DecisionType, GameState, WinReason
-
-
-STOP_REASON_KEYS: Tuple[str, ...] = (
-    "VP_TRACK",
-    "FINAL_SCORING",
-    "DEFCON_FORCED",
-    "DEFCON_UNFORCED",
-    "WARGAMES",
-    "EUROPE_CONTROL",
-    "HELD_SCORING_CARD",
-    "CUBAN_MISSILE_CRISIS",
+from eval.defcon_classifier import (  # Re-exported single source of truth
+    STOP_REASON_KEYS,
+    classify_defcon_suicide,
+    classify_stop_reason,
+    empty_stop_reasons,
 )
 
 
-def empty_stop_reasons() -> Dict[str, int]:
-    """Return a fresh stop-reason counter object with all 8 canonical keys initialized to 0."""
-    return {k: 0 for k in STOP_REASON_KEYS}
-
-
-def classify_defcon_suicide(state: GameState) -> Tuple[Optional[Side], Optional[Side], bool]:
-    """Classify a DEFCON-1 ending as unforced self-suicide vs. opponent-forced active trap.
-
-    Returns `(loser, trigger_actor, is_forced_trap)`:
-      - `loser`: phasing player who lost by DEFCON 1 (`state.defcon_suicide_player`).
-      - `trigger_actor`: player who clicked the final atomic action dropping DEFCON 2 -> 1.
-      - `is_forced_trap`: True when `trigger_actor != loser` (opponent actively pulled the
-        trigger on `loser`'s AR via CIA Created, Lone Gunman, Tear Down This Wall, Ortega,
-        Grain Sales, Star Wars, or Olympic Games!).
-    """
-    if state.win_reason != WinReason.DEFCON_SUICIDE:
-        return None, None, False
-    loser = state.defcon_suicide_player
-    trigger_actor = state.history[-1].player if state.history else loser
-    is_forced_trap = loser is not None and trigger_actor is not None and trigger_actor != loser
-    return loser, trigger_actor, is_forced_trap
-
-
-def classify_stop_reason(state: GameState) -> str:
-    """Map a terminal GameState to its exact canonical stop-reason key (incl. DEFCON_FORCED vs DEFCON_UNFORCED)."""
-    wr = state.win_reason
-    if wr == WinReason.DEFCON_SUICIDE:
-        _, _, is_forced_trap = classify_defcon_suicide(state)
-        return "DEFCON_FORCED" if is_forced_trap else "DEFCON_UNFORCED"
-    name = wr.name
-    return name if name in STOP_REASON_KEYS else "FINAL_SCORING"
 from model.heuristics import (
-    ALL_STYLE_BOTS,
     STYLE_PROFILES,
     heuristic_action_scores,
     heuristic_v2_action_scores,

@@ -10,8 +10,8 @@ End-to-end **from-scratch Reinforcement Learning** engine, **102M GNN + Qwen2 Tr
 - **102M Full-RL + GNN Architecture (`model/hf_policy.py`):** 12-layer × 768d Qwen2 backbone (100% trainable FP32 master weights, BF16 autocast, fused `F.rms_norm`, zero LoRA) + 84-country `BoardGraphConv` GNN + pure entity-aligned Country/Card Pointer Heads + Asymmetric Privileged MSE Critic + Zone-5 Unseen-Card Belief Head + `ActionClearanceLayer` (zero hardcoded strategy rules in RL).
 - **High-Throughput Single-GPU League PPO (`training/`):**
   - Persistent `PingPongRolloutPool` (multi-process zero-copy `SharedMemory` workers overlapped with batched GPU inference via Selective-BF16-Linear rollout shadow policy).
-  - Macro-batch gradient accumulation (`eff_mb = 8,192`), Damped Multi-Period Cosine LR with `2×` Asymmetric Critic/Belief Head LR, branching-aware hinged analytical entropy, and 9D behavioral-diversity PFSP League pool.
-  - Non-blocking background CPU Elo gates (`eval/async_gate.py`) calibrated via Global Joint Bradley-Terry Elo (`eval/elo.py`) against 5 distinct style heuristics and a strictly held-out Grandmaster heuristic (`heldout_gm`, 0% in training).
+  - Macro-batch gradient accumulation (`eff_mb = 8,192`), Damped Multi-Period Cosine LR with `2×` Asymmetric Critic/Belief Head LR, branching-aware hinged analytical entropy, and a clean **Top-3 Elo League** (95% self-play / 5% league).
+  - Non-blocking background CPU 3-stage Elo gates (`eval/async_gate.py`) calibrated via Global Joint Bradley-Terry Elo (`eval/elo.py`) against 5 distinct style bots and a strictly held-out Grandmaster benchmark (`heldout_gm`, 0% in training).
 - **Interactive Board, Steam Companion Mode & Live Dashboard (`server/`, `web/`):**
   - Play against RL/heuristic bots or mirror a live Steam game with 32-sample belief-weighted Monte-Carlo value evaluation, manual die/card injection, and 60-step Undo/Redo at `/`.
   - Live training metrics, ranked Global BT Elo leaderboard, 9D Playstyle breakdown, and interactive Markdown game trace viewer at `/dashboard`.
@@ -37,15 +37,14 @@ training/
   common.py         # Backbone factory, supervised loss & paired US/USSR mirror mode assignment
   rewards.py        # Zero-sum terminal rewards, VP margin shaping & telemetry helpers
   sft.py            # Parallel heuristic SFT warm-start
-  iterative_sft.py  # Side-balanced Winner-Filtered SFT (ReST)
   rollout_pool.py   # Zero-copy SharedMemory Ping-Pong multi-process rollout pool
-  ppo.py            # League Self-Play Masked PPO (periodic LR, 2x critic LR, macro-batching, pinned H2D)
-  leaderboard.py    # Atomic cross-process leaderboard store, 9D playstyle tracking & checkpoint pruner
+  ppo.py            # Top-3 League Self-Play Masked PPO (periodic LR, 2x critic LR, macro-batching, pinned H2D)
+  leaderboard.py    # Atomic cross-process leaderboard store & Top-3 Elo checkpoint pruner
   run_long_campaign.py # Crash-safe million-game campaign launcher
 eval/
   elo.py            # Unified Laplace-smoothed Global Joint Bradley-Terry Elo engine
   arena.py          # Batched paired US/USSR mirror evaluator (`temp = 1.0`)
-  async_gate.py     # Background CPU 4-stage gating evaluator (zero GPU stall)
+  async_gate.py     # Background CPU 3-stage gating evaluator (zero GPU stall)
   tournament.py     # Round-Robin tournament & Head-to-Head matrix
   replay.py         # Non-mutating Turn-by-Turn Markdown match transcript generator
 server/ & web/
@@ -79,7 +78,7 @@ python -m training.run_long_campaign \
   --iters-per-wave 2000 --games-per-iter 768 --batch-envs 768 \
   --rollout-workers 16 --batch-size 512 --grad-accum 16 \
   --eval-every 4 --eval-pairs 20 --async-cpu-eval \
-  --heur-frac 0.02 --league-frac 0.08 --rollout-heur train_styles --eval-anchor heldout_gm \
+  --heur-frac 0.0 --league-frac 0.05 --rollout-heur train_styles --eval-anchor heldout_gm \
   --base-lr 4.2e-5 --min-lr 1.5e-5 --warmup-iters 5 --lr-period-iters 90 \
   --critic-lr-mult 2.0 --base-ent 0.0035 --min-ent 0.0020 --ent-target 0.50 \
   --clip-low 0.50 --clip-high 1.00 --kl-coef 0.0 --target-kl 0.25

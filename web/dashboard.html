@@ -6,13 +6,13 @@
 <title>Twilight Struggle RL — Live Training Leaderboard</title>
 <style>
   :root {
-    --bg: #070b14;
-    --panel: #0f1625;
-    --panel2: #151f33;
-    --border: #23324e;
-    --border-soft: #1a253b;
+    --bg: #060a13;
+    --panel: #0e1525;
+    --panel2: #141e33;
+    --border: rgba(52, 74, 114, 0.52);
+    --border-soft: rgba(34, 49, 78, 0.58);
     --text: #eef3fc;
-    --muted: #8ea2c4;
+    --muted: #8fa4c6;
     --dim: #64748b;
     --accent: #38bdf8;
     --gold: #f59e0b;
@@ -23,19 +23,41 @@
     --us: #60a5fa;
     --ussr: #f87171;
   }
-  * { box-sizing: border-box; margin: 0; padding: 0; font-family: 'Segoe UI', system-ui, -apple-system, sans-serif; }
-  body { background: var(--bg); color: var(--text); min-height: 100vh; display: flex; flex-direction: column; }
+  * { box-sizing: border-box; margin: 0; padding: 0; font-family: 'Inter', 'Segoe UI', system-ui, -apple-system, sans-serif; }
+  body {
+    background:
+      radial-gradient(ellipse 75% 42% at 14% -8%, rgba(56, 189, 248, 0.09), transparent 65%),
+      radial-gradient(ellipse 65% 38% at 86% -10%, rgba(168, 85, 247, 0.08), transparent 65%),
+      var(--bg);
+    background-attachment: fixed;
+    color: var(--text); min-height: 100vh; display: flex; flex-direction: column;
+    -webkit-font-smoothing: antialiased;
+  }
   .num { font-variant-numeric: tabular-nums; }
+  ::-webkit-scrollbar { width: 7px; height: 7px; }
+  ::-webkit-scrollbar-track { background: #090e1a; }
+  ::-webkit-scrollbar-thumb { background: #223250; border-radius: 999px; }
+  ::-webkit-scrollbar-thumb:hover { background: #334a73; }
 
   header {
+    position: sticky; top: 0; z-index: 40;
     display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
-    padding: 12px 24px; background: var(--panel); border-bottom: 1px solid var(--border);
+    padding: 13px 28px;
+    background: rgba(12, 18, 32, 0.84);
+    backdrop-filter: blur(14px);
+    border-bottom: 1px solid var(--border);
+    box-shadow: 0 6px 24px rgba(0, 0, 0, 0.28);
   }
-  .brand { display: flex; align-items: center; gap: 12px; }
-  .brand h1 { font-size: 15.5px; font-weight: 800; letter-spacing: 0.6px; }
+  .brand { display: flex; align-items: center; gap: 14px; }
+  .brand h1 {
+    font-size: 15px; font-weight: 800; letter-spacing: 0.75px;
+    background: linear-gradient(90deg, #f8fafc 0%, #bae6fd 100%);
+    -webkit-background-clip: text; -webkit-text-fill-color: transparent;
+  }
   .live-pill {
-    display: inline-flex; align-items: center; gap: 7px; padding: 4px 11px; border-radius: 999px;
-    font-size: 11px; font-weight: 700; background: #162136; border: 1px solid #2e4063;
+    display: inline-flex; align-items: center; gap: 7px; padding: 4px 12px; border-radius: 999px;
+    font-size: 11px; font-weight: 700; letter-spacing: 0.35px;
+    background: rgba(20, 31, 51, 0.9); border: 1px solid rgba(56, 189, 248, 0.28);
   }
   .dot { width: 8px; height: 8px; border-radius: 50%; background: #64748b; }
   .dot.running { background: var(--green); box-shadow: 0 0 10px var(--green); animation: pulse 1.4s infinite; }
@@ -43,62 +65,74 @@
 
   .nav-actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
   a.nav-btn, button {
-    background: #1a2740; color: var(--text); border: 1px solid #304469; text-decoration: none;
-    padding: 6px 12px; border-radius: 7px; font-size: 11.5px; font-weight: 600; cursor: pointer; transition: 0.14s;
+    background: #17233a; color: var(--text); border: 1px solid #2d4268; text-decoration: none;
+    padding: 7px 13px; border-radius: 8px; font-size: 11.5px; font-weight: 600; cursor: pointer; transition: all 0.15s ease;
   }
-  a.nav-btn:hover, button:hover { background: #26385b; }
-  button.warn { background: rgba(239,68,68,0.14); border-color: rgba(239,68,68,0.55); color: #fca5a5; padding: 4px 10px; font-size: 11px; }
-  button.warn:hover { background: rgba(239,68,68,0.26); }
-  a.primary, button.primary { background: #1d4ed8; border-color: #3b82f6; color: #fff; }
-  a.primary:hover, button.primary:hover { background: #2563eb; }
+  a.nav-btn:hover, button:hover { background: #223456; border-color: #3f5c8f; }
+  button.warn { background: rgba(239,68,68,0.12); border-color: rgba(239,68,68,0.48); color: #fca5a5; padding: 5px 11px; font-size: 11px; }
+  button.warn:hover { background: rgba(239,68,68,0.24); border-color: rgba(239,68,68,0.7); }
+  a.primary, button.primary { background: linear-gradient(180deg, #2563eb 0%, #1d4ed8 100%); border-color: #3b82f6; color: #fff; box-shadow: 0 2px 12px rgba(37, 99, 235, 0.28); }
+  a.primary:hover, button.primary:hover { background: linear-gradient(180deg, #3b82f6 0%, #2563eb 100%); }
 
-  .container { max-width: 1440px; width: 100%; margin: 0 auto; padding: 18px 24px 28px; display: flex; flex-direction: column; gap: 16px; }
+  .container { max-width: 1460px; width: 100%; margin: 0 auto; padding: 20px 28px 34px; display: flex; flex-direction: column; gap: 18px; }
 
   /* Cards & Grids */
-  .hero-grid { display: grid; grid-template-columns: 1.55fr 1.15fr 0.85fr; gap: 14px; }
+  .hero-grid { display: grid; grid-template-columns: 1.6fr 1.15fr 0.85fr; gap: 16px; }
   .card {
-    background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 15px 18px;
-    display: flex; flex-direction: column; gap: 10px;
+    background: linear-gradient(180deg, rgba(17, 25, 43, 0.94) 0%, rgba(12, 19, 34, 0.98) 100%);
+    border: 1px solid var(--border); border-radius: 14px; padding: 16px 19px;
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.045), 0 8px 26px rgba(0, 0, 0, 0.28);
+    display: flex; flex-direction: column; gap: 11px;
+    transition: border-color 0.18s ease;
   }
+  .card:hover { border-color: rgba(71, 102, 154, 0.72); }
   .card.champion {
-    background: linear-gradient(135deg, rgba(245,158,11,0.12) 0%, #0f1625 56%, rgba(56,189,248,0.06) 100%);
-    border-color: rgba(245,158,11,0.48); box-shadow: 0 0 22px rgba(245,158,11,0.08);
+    background: linear-gradient(135deg, rgba(245,158,11,0.13) 0%, rgba(14,21,37,0.97) 52%, rgba(56,189,248,0.07) 100%);
+    border-color: rgba(245,158,11,0.46);
+    box-shadow: inset 0 1px 0 rgba(253, 230, 138, 0.1), 0 10px 28px rgba(245,158,11,0.08);
   }
+  .card.champion:hover { border-color: rgba(245,158,11,0.68); }
   .card-title {
     font-size: 11px; text-transform: uppercase; letter-spacing: 0.85px; color: var(--muted); font-weight: 700;
     display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap;
   }
 
-  .champ-name { font-size: 18.5px; font-weight: 800; color: #fde68a; display: flex; align-items: center; gap: 8px; }
-  .stat-row { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
-  .stat-box { background: rgba(11,18,32,0.8); border: 1px solid #22314e; border-radius: 8px; padding: 8px 10px; }
-  .stat-box span.lbl { display: block; font-size: 9.5px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.5px; margin-bottom: 2px; }
-  .stat-box strong { font-size: 15.5px; font-weight: 800; }
+  .champ-name { font-size: 19px; font-weight: 800; color: #fde68a; display: flex; align-items: center; gap: 8px; letter-spacing: -0.2px; }
+  .stat-row { display: grid; grid-template-columns: repeat(4, 1fr); gap: 9px; }
+  .stat-box {
+    background: rgba(8, 13, 24, 0.74); border: 1px solid rgba(40, 58, 92, 0.7);
+    border-radius: 10px; padding: 9px 11px;
+  }
+  .stat-box span.lbl { display: block; font-size: 9.5px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.55px; margin-bottom: 3px; }
+  .stat-box strong { font-size: 16px; font-weight: 800; }
   .stat-box .sub { font-size: 10.5px; color: var(--muted); margin-top: 2px; }
 
-  .progress-wrap { height: 9px; background: #162136; border-radius: 999px; overflow: hidden; border: 1px solid #283959; }
-  .progress-fill { height: 100%; background: linear-gradient(90deg, #38bdf8, #22c55e); transition: width 0.4s; }
+  .progress-wrap { height: 8px; background: #111b2e; border-radius: 999px; overflow: hidden; border: 1px solid #243554; }
+  .progress-fill { height: 100%; background: linear-gradient(90deg, #38bdf8, #22c55e); transition: width 0.4s ease; border-radius: 999px; }
+  .progress-fill.vram { background: linear-gradient(90deg, #a855f7, #38bdf8); }
+  .progress-fill.vram.warn { background: linear-gradient(90deg, #f59e0b, #f97316); }
+  .progress-fill.vram.crit { background: linear-gradient(90deg, #ef4444, #dc2626); }
 
   /* Charts Grids */
-  .charts-3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; }
+  .charts-3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; }
   .chart-box { height: 205px; width: 100%; display: block; }
   .chart-box-lg { height: 265px; width: 100%; display: block; }
 
   /* Rollout Sub-Panels & Tabs */
-  .tab-bar { display: flex; gap: 4px; flex-wrap: wrap; background: #0a101d; border: 1px solid var(--border); border-radius: 8px; padding: 3px; }
+  .tab-bar { display: flex; gap: 4px; flex-wrap: wrap; background: #080d18; border: 1px solid var(--border); border-radius: 9px; padding: 3px; }
   .tab-btn {
     background: transparent; border: 1px solid transparent; color: var(--muted);
-    padding: 4px 9px; border-radius: 6px; font-size: 11px; font-weight: 600; cursor: pointer; text-transform: none; letter-spacing: 0;
+    padding: 4px 10px; border-radius: 6px; font-size: 11px; font-weight: 600; cursor: pointer; text-transform: none; letter-spacing: 0;
   }
   .tab-btn:hover { color: var(--text); background: #162136; }
-  .tab-btn.active { background: #1e3254; color: #eef6ff; border-color: #38bdf8; }
+  .tab-btn.active { background: #1c3154; color: #eef6ff; border-color: rgba(56,189,248,0.65); }
 
   .rollout-strip {
     display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
-    background: #0b111f; border: 1px solid var(--border-soft); border-radius: 8px; padding: 8px 12px; font-size: 11.5px;
+    background: rgba(8, 13, 24, 0.78); border: 1px solid var(--border-soft); border-radius: 10px; padding: 9px 13px; font-size: 11.5px;
   }
   .subchart-card {
-    background: #0b111f; border: 1px solid var(--border-soft); border-radius: 9px; padding: 11px 13px;
+    background: rgba(8, 13, 24, 0.72); border: 1px solid var(--border-soft); border-radius: 11px; padding: 12px 14px;
     display: flex; flex-direction: column; gap: 6px;
   }
   .subchart-hdr {
@@ -109,36 +143,42 @@
 
   .stop-chips { display: flex; flex-wrap: wrap; gap: 5px; }
   .stop-chip {
-    background: #121b2e; border: 1px solid #22314e; padding: 2px 7px; border-radius: 999px;
+    background: rgba(16, 24, 42, 0.9); border: 1px solid #22314e; padding: 2px 8px; border-radius: 999px;
     font-size: 10.5px; white-space: nowrap;
   }
 
   /* Cleaned-Up Leaderboard Table */
   .lb-controls { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; text-transform: none; letter-spacing: 0; }
   .lb-select {
-    background: #162136; color: #eaf0fa; border: 1px solid #2d4063; border-radius: 6px;
-    padding: 4px 8px; font-size: 11px; font-weight: 600;
+    background: #131d32; color: #eaf0fa; border: 1px solid #2b3f63; border-radius: 7px;
+    padding: 5px 9px; font-size: 11px; font-weight: 600; outline: none;
   }
+  .lb-select:focus { border-color: var(--accent); }
   table.lb-table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
   table.lb-table th {
-    padding: 9px 10px; text-align: left; font-size: 10px; text-transform: uppercase; letter-spacing: 0.65px;
-    color: var(--muted); background: #0b111e; border-bottom: 1px solid var(--border); white-space: nowrap;
+    padding: 10px 11px; text-align: left; font-size: 10px; text-transform: uppercase; letter-spacing: 0.65px;
+    color: var(--muted); background: rgba(9, 14, 26, 0.92); border-bottom: 1px solid var(--border); white-space: nowrap;
   }
   table.lb-table th.r, table.lb-table td.r { text-align: right; }
-  table.lb-table td { padding: 10px 10px; border-bottom: 1px solid var(--border-soft); vertical-align: middle; }
-  table.lb-table tbody tr.lb-row { cursor: pointer; transition: background 0.12s; }
-  table.lb-table tbody tr.lb-row:hover { background: rgba(56,189,248,0.06); }
-  table.lb-table tbody tr.row-champ { background: rgba(245,158,11,0.09); }
-  table.lb-table tbody tr.row-champ:hover { background: rgba(245,158,11,0.14); }
+  table.lb-table td { padding: 11px 11px; border-bottom: 1px solid var(--border-soft); vertical-align: middle; }
+  table.lb-table tbody tr.lb-row { cursor: pointer; transition: background 0.14s ease; }
+  table.lb-table tbody tr.lb-row:hover { background: rgba(56,189,248,0.065); }
+  table.lb-table tbody tr.row-champ { background: linear-gradient(90deg, rgba(245,158,11,0.11) 0%, rgba(245,158,11,0.03) 100%); }
+  table.lb-table tbody tr.row-champ:hover { background: linear-gradient(90deg, rgba(245,158,11,0.16) 0%, rgba(245,158,11,0.06) 100%); }
+  table.lb-table tbody tr.row-ref { background: rgba(10, 15, 28, 0.45); }
+  table.lb-table tbody tr.row-ref-first td { border-top: 1px dashed rgba(148, 163, 184, 0.28); }
   table.lb-table tbody tr.row-pruned { opacity: 0.45; }
   table.lb-table tbody tr.row-pruned .ckpt-title { text-decoration: line-through; }
-  table.lb-table tbody tr.detail-row td { background: #0a101d; padding: 10px 14px; border-bottom: 1px solid var(--border); }
+  table.lb-table tbody tr.detail-row td { background: #080e1a; padding: 12px 16px; border-bottom: 1px solid var(--border); }
 
   .rank-badge {
-    display: inline-flex; align-items: center; justify-content: center; min-width: 28px; height: 22px;
-    border-radius: 6px; font-weight: 800; font-size: 11.5px; background: #141e33; color: var(--muted);
+    display: inline-flex; align-items: center; justify-content: center; min-width: 30px; height: 23px;
+    border-radius: 7px; font-weight: 800; font-size: 11.5px; background: #141e33; color: var(--muted);
+    border: 1px solid rgba(51, 71, 109, 0.45);
   }
-  .rank-badge.r1 { background: rgba(245,158,11,0.2); color: #fde68a; border: 1px solid rgba(245,158,11,0.5); }
+  .rank-badge.r1 { background: rgba(245,158,11,0.22); color: #fde68a; border-color: rgba(245,158,11,0.58); box-shadow: 0 0 10px rgba(245,158,11,0.16); }
+  .rank-badge.r2 { background: rgba(203,213,225,0.14); color: #e2e8f0; border-color: rgba(203,213,225,0.42); }
+  .rank-badge.r3 { background: rgba(217,119,6,0.16); color: #fdba74; border-color: rgba(217,119,6,0.45); }
 
   .ckpt-title { font-weight: 700; color: var(--text); font-size: 12.8px; display: flex; align-items: center; gap: 6px; }
   .ckpt-meta { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 3px; font-size: 10.5px; color: var(--muted); }
@@ -226,24 +266,24 @@
       <div class="champ-name" id="champ-name">No Champion Yet</div>
       <div class="stat-row">
         <div class="stat-box num">
-          <span class="lbl">Global Elo</span>
+          <span class="lbl">Pure RL Elo</span>
           <strong id="champ-elo" style="color:#fde68a;">—</strong>
           <div class="sub" id="champ-elo-delta">—</div>
         </div>
         <div class="stat-box num">
-          <span class="lbl" id="champ-wr-lbl">🔒 Held-Out GM</span>
-          <strong id="champ-wr" style="color:#fda4af;">—</strong>
-          <div class="sub" id="champ-sides">—</div>
+          <span class="lbl">⚔ vs Top RL Peers</span>
+          <strong id="champ-vs-champ" style="color:#38bdf8;">—</strong>
+          <div class="sub" id="champ-vs-sub">live LB H2H</div>
         </div>
         <div class="stat-box num">
-          <span class="lbl">🎨 Train Styles</span>
-          <strong id="champ-styles" style="color:#5eead4;">—</strong>
-          <div class="sub" id="champ-gen-gap">—</div>
-        </div>
-        <div class="stat-box num">
-          <span class="lbl">D1 Self / MilOps↓</span>
+          <span class="lbl">D1 Unf / Trap</span>
           <strong id="champ-traps" style="font-size:13.5px;">—</strong>
           <div class="sub" id="champ-milops">—</div>
+        </div>
+        <div class="stat-box num">
+          <span class="lbl" id="champ-wr-lbl">🛡 GM Sanity Test</span>
+          <strong id="champ-wr" style="color:#4ade80;">—</strong>
+          <div class="sub" id="champ-sides">regression only · not in Elo</div>
         </div>
       </div>
       <div id="champ-stops-strip" class="stop-chips"></div>
@@ -268,73 +308,84 @@
     <div class="card">
       <div class="card-title"><span>🖥 GPU Telemetry</span><span id="gpu-name" class="muted">—</span></div>
       <div class="stat-row" style="grid-template-columns:1fr 1fr;">
-        <div class="stat-box num"><span class="lbl">GPU Util</span><strong id="gpu-util" style="color:var(--accent);">—</strong></div>
-        <div class="stat-box num"><span class="lbl">VRAM Used</span><strong id="gpu-mem" style="color:var(--purple);font-size:13.5px;">—</strong></div>
+        <div class="stat-box num">
+          <span class="lbl">GPU Util</span>
+          <strong id="gpu-util" style="color:var(--accent);">—</strong>
+          <div class="sub" id="gpu-util-sub">compute load</div>
+        </div>
+        <div class="stat-box num">
+          <span class="lbl">VRAM Used</span>
+          <strong id="gpu-mem" style="color:var(--purple);font-size:14.5px;">—</strong>
+          <div class="sub" id="gpu-vram-free">—</div>
+        </div>
       </div>
-      <div style="font-size:11px;color:var(--muted);margin-top:auto;">Async CPU Gates run in parallel (zero GPU stall). 5 upgraded v4 Grandmaster style bots train diversity; <strong>🔒 Held-Out Apex GM</strong> is strictly unseen eval only.</div>
+      <div style="margin-top:auto;display:flex;flex-direction:column;gap:6px;">
+        <div class="progress-wrap"><div id="gpu-vram-bar" class="progress-fill vram" style="width:0%;"></div></div>
+        <div style="display:flex;justify-content:space-between;font-size:11px;color:var(--muted);" class="num">
+          <span>VRAM Allocation</span>
+          <span id="gpu-vram-pct">—</span>
+        </div>
+      </div>
     </div>
   </section>
 
-  <!-- 2. Arena Evaluation Progress (Per Arena Gate) -->
+  <!-- 2. Arena Evaluation Progress (Pure RL Gates) -->
   <section class="charts-3">
     <div class="card">
       <div class="card-title">
-        <span>⚡ Global Elo Trajectory <span id="elo-live-badge" class="num" style="color:#fde68a;font-size:10.5px;margin-left:5px;"></span></span>
-        <span style="font-size:9.5px;"><span style="color:#fde68a;">● Elo</span> &nbsp;<span style="color:#fda4af;">- - 🔒Held-Out</span> &nbsp;<span style="color:#5eead4;">- - 🎨Styles</span></span>
+        <span>⚡ Pure RL Elo Trajectory <span id="elo-live-badge" class="num" style="color:#fde68a;font-size:10.5px;margin-left:5px;"></span></span>
+        <span style="font-size:9.5px;"><span style="color:#fde68a;">● Gate</span> &nbsp;<span style="color:#f59e0b;">— EMA</span> &nbsp;<span style="color:#38bdf8;">- - 👑 Champ</span></span>
       </div>
       <svg id="chart-elo" class="chart-box" viewBox="0 0 600 205"></svg>
     </div>
     <div class="card">
       <div class="card-title">
-        <span>🧪 Generalization: 🔒 Held-Out vs 🎨 Seen Styles</span>
-        <span style="font-size:9.5px;"><span style="color:#fda4af;">● 🔒Held-Out</span> &nbsp;<span style="color:#5eead4;">● 🎨Styles</span> &nbsp;<span class="us">⋯US</span> &nbsp;<span class="ussr">⋯SU</span></span>
+        <span>⚔ Challenger vs Champ &amp; Peers (Gates)</span>
+        <span style="font-size:9.5px;"><span style="color:#38bdf8;">● vs Champ</span> &nbsp;<span style="color:#c084fc;">● vs Peer</span> &nbsp;<span class="us">⋯US</span> &nbsp;<span class="ussr">⋯SU</span></span>
       </div>
       <svg id="chart-wr" class="chart-box" viewBox="0 0 600 205"></svg>
     </div>
     <div class="card">
       <div class="card-title">
-        <span>🛡 DEFCON-1 &amp; Trap Mastery (Arena Gates)</span>
-        <span style="font-size:9.5px;"><span style="color:#f97316;">● Self D1↓</span> &nbsp;<span style="color:#4ade80;">● Trap↑</span> &nbsp;<span style="color:#c084fc;">● SC↓</span></span>
+        <span>🛡 DEFCON-1 Discipline &amp; Traps (Gates)</span>
+        <span style="font-size:9.5px;"><span style="color:#f97316;">● Unforced↓</span> &nbsp;<span style="color:#fb7185;">⋯Total Self</span> &nbsp;<span style="color:#4ade80;">● Trap↑</span></span>
       </div>
       <svg id="chart-traps" class="chart-box" viewBox="0 0 600 205"></svg>
     </div>
   </section>
 
-  <!-- 3. Unified RL Rollout Batch (384 Games / Iter) — Statistics vs. RL Steps -->
+  <!-- 3. Unified RL Rollout Batch — Statistics vs. RL Steps -->
   <section class="card">
     <div class="card-title">
-      <span>⚡ RL Rollout Batch (<span id="rollout-batch-n">512</span> Games / Iter) — Statistics vs. RL Steps <span id="rollout-step-badge" class="num" style="color:#38bdf8;font-size:11px;margin-left:6px;"></span></span>
+      <span>⚡ RL Rollout Batch (<span id="rollout-batch-n">768</span> Games / Iter) — Statistics vs. RL Steps <span id="rollout-step-badge" class="num" style="color:#38bdf8;font-size:11px;margin-left:6px;"></span></span>
       <div class="tab-bar" id="rollout-tabs">
-        <button class="tab-btn active" data-tab="all" onclick="setRolloutTab('all')">All (6 Plots)</button>
-        <button class="tab-btn" data-tab="wr" onclick="setRolloutTab('wr')">Win Rates</button>
+        <button class="tab-btn active" data-tab="all" onclick="setRolloutTab('all')">Overview (6)</button>
+        <button class="tab-btn" data-tab="wr" onclick="setRolloutTab('wr')">League &amp; Sides</button>
+        <button class="tab-btn" data-tab="d1" onclick="setRolloutTab('d1')">DEFCON-1</button>
+        <button class="tab-btn" data-tab="ppo" onclick="setRolloutTab('ppo')">PPO Health</button>
         <button class="tab-btn" data-tab="turn" onclick="setRolloutTab('turn')">Avg Turn</button>
         <button class="tab-btn" data-tab="space" onclick="setRolloutTab('space')">Space Race</button>
         <button class="tab-btn" data-tab="milops" onclick="setRolloutTab('milops')">MilOps Lost</button>
-        <button class="tab-btn" data-tab="d1" onclick="setRolloutTab('d1')">DEFCON-1 &amp; SC</button>
         <button class="tab-btn" data-tab="stops" onclick="setRolloutTab('stops')">Stop Reasons</button>
-        <button class="tab-btn" data-tab="ppo" onclick="setRolloutTab('ppo')">PPO Health</button>
       </div>
     </div>
     <div id="rollout-latest-strip" class="rollout-strip">
-      <span class="muted">Waiting for Step 1 (512 rollout games) to finish...</span>
+      <span class="muted">Waiting for rollout telemetry...</span>
     </div>
     <div id="rollout-plots-wrap"></div>
   </section>
 
-  <!-- 4. Cleaned-Up Checkpoint Leaderboard (Single Source of Truth · Zero Duplication) -->
+  <!-- 4. Top-N Pure RL Checkpoint Leaderboard -->
   <section class="card">
     <div class="card-title">
-      <span>🏆 Checkpoint Leaderboard <span id="lb-count" class="muted" style="font-weight:600;margin-left:6px;text-transform:none;">0 checkpoints</span></span>
+      <span>🏆 Pure RL Elo Leaderboard <span id="lb-count" class="muted" style="font-weight:600;margin-left:6px;text-transform:none;">0 checkpoints</span></span>
       <div class="lb-controls">
-        <label style="font-size:11px;color:var(--muted);display:inline-flex;align-items:center;gap:5px;cursor:pointer;">
-          <input type="checkbox" id="show-pruned" onchange="renderAll()" /> Show Pruned
-        </label>
         <select id="lb-sort" class="lb-select" onchange="renderAll()">
           <option value="elo">Sort: Elo Rank</option>
           <option value="newest">Sort: Newest First</option>
           <option value="oldest">Sort: Oldest First</option>
         </select>
-        <button class="warn" onclick="pruneNow()">Prune Losers</button>
+        <button class="warn" onclick="pruneNow()">Prune Beyond Top 8</button>
       </div>
     </div>
     <div style="overflow-x:auto;">
@@ -342,11 +393,10 @@
         <thead>
           <tr>
             <th style="width:52px;">Rank</th>
-            <th>Agent / Checkpoint <span style="font-weight:400;text-transform:none;color:var(--dim);">(click row for per-style &amp; stop breakdown)</span></th>
+            <th>RL Checkpoint <span style="font-weight:400;text-transform:none;color:var(--dim);">(click row for playstyle &amp; stop breakdown)</span></th>
             <th>Created</th>
-            <th class="r">Global Elo</th>
-            <th>🔒 vs Held-Out GM</th>
-            <th>🎨 vs Train Styles</th>
+            <th class="r">Pure RL Elo</th>
+            <th>⚔ vs Current #1</th>
             <th class="r">Turn</th>
             <th class="r">Space (US/SU)</th>
             <th class="r">MilOps ↓ (US/SU)</th>
@@ -419,9 +469,31 @@ function toggleCkptDetail(key) {
 }
 
 function renderGpu(gpu) {
-  document.getElementById('gpu-name').textContent = gpu.name || 'CPU';
-  document.getElementById('gpu-util').textContent = gpu.util_pct !== undefined ? gpu.util_pct + '%' : '—';
-  document.getElementById('gpu-mem').textContent = gpu.mem_used_gb !== undefined ? `${gpu.mem_used_gb} / ${gpu.mem_total_gb} GB` : '—';
+  document.getElementById('gpu-name').textContent = (gpu.name || 'CPU').replace(/^NVIDIA GeForce\s+/i, '');
+  const u = gpu.util_pct;
+  document.getElementById('gpu-util').textContent = u !== undefined ? u + '%' : '—';
+  const uSub = document.getElementById('gpu-util-sub');
+  if (uSub) uSub.textContent = u !== undefined ? (u >= 90 ? 'saturated' : (u >= 50 ? 'active' : 'idle / CPU')) : 'compute load';
+
+  const used = gpu.mem_used_gb, tot = gpu.mem_total_gb;
+  document.getElementById('gpu-mem').textContent = (used !== undefined && tot !== undefined) ? `${used} / ${tot} GB` : '—';
+  const freeEl = document.getElementById('gpu-vram-free');
+  const barEl = document.getElementById('gpu-vram-bar');
+  const pctEl = document.getElementById('gpu-vram-pct');
+  if (used !== undefined && tot > 0) {
+    const pct = Math.min(100, (used / tot) * 100);
+    const freeGb = Math.max(0, tot - used);
+    if (freeEl) freeEl.textContent = `${freeGb.toFixed(1)} GB headroom`;
+    if (pctEl) pctEl.textContent = `${pct.toFixed(0)}% used`;
+    if (barEl) {
+      barEl.style.width = pct.toFixed(1) + '%';
+      barEl.className = 'progress-fill vram' + (pct >= 93 ? ' crit' : (pct >= 84 ? ' warn' : ''));
+    }
+  } else {
+    if (freeEl) freeEl.textContent = '—';
+    if (pctEl) pctEl.textContent = '—';
+    if (barEl) barEl.style.width = '0%';
+  }
 }
 
 async function fetchLeaderboard() {
@@ -494,12 +566,19 @@ function cleanTitle(e) {
   if (f === 'style_space' || e.key === 'style_space') return 'Space & Card Economy';
   if (f === 'heuristic' || e.key === 'heuristic') return 'Legacy Heuristic v1 (1492 Anchor)';
   if (f === 'random' || e.key === 'random') return 'Uniform Legal Random';
-  if (f === 'rl_110m_champion.pt') return '98M Full-RL+GNN Champion';
-  if (f === 'sft_110m.pt') return '98M Full-RL+GNN SFT Warm-Start';
+  if (f === 'rl_110m_champion.pt') {
+    if (e.is_champion) return '102M Full-RL+GNN Champion';
+    const kTxt = e.total_games ? ` · ${(e.total_games / 1000).toFixed(1)}k` : '';
+    return `102M Full-RL+GNN${kTxt}`;
+  }
+  if (f === 'sft_110m.pt') return '102M Full-RL+GNN SFT Warm-Start';
   const mm = f.match(/^milestone_(\d+)k(?:_elo(\d+))?\.pt$/);
   if (mm) return `🏛 Milestone · ${mm[1]}k`;
   const m = f.match(/^ppo_iter_(\d+)_(\d+)g\.pt$/);
-  if (m) return `98M PPO Snapshot · Iter ${Number(m[1])}`;
+  if (m) {
+    const gNum = Number(m[2]);
+    return `102M Full-RL+GNN · ${(gNum / 1000).toFixed(1)}k`;
+  }
   return (e.name || f).replace(/\s*·\s*[\d,]+g\b.*$/i, '').replace(/\s*\((Baseline|Train Style|Unseen Eval)\)$/i, '').trim();
 }
 
@@ -773,7 +852,7 @@ function buildSvgChart(W, H, steps, opts) {
   return svg;
 }
 
-function drawEloChart(svgId, history, heldoutElo = 1500, stylesAvgElo = null) {
+function drawEloChart(svgId, history, champElo = null) {
   const svg = document.getElementById(svgId);
   if (!svg) return;
   svg.innerHTML = '';
@@ -787,22 +866,18 @@ function drawEloChart(svgId, history, heldoutElo = 1500, stylesAvgElo = null) {
     const empty = document.createElementNS(ns, 'text');
     empty.setAttribute('x', W / 2); empty.setAttribute('y', H / 2);
     empty.setAttribute('fill', '#64748b'); empty.setAttribute('font-size', '11.5'); empty.setAttribute('text-anchor', 'middle');
-    empty.textContent = 'Live Elo points appear at each Arena gate...';
+    empty.textContent = 'Pure RL Elo points appear at each Arena gate...';
     svg.appendChild(empty);
     return;
   }
   const latest = ptsRaw[ptsRaw.length - 1];
-  const peakElo = Math.max(...ptsRaw.map(p => p.elo));
-  const refElo = heldoutElo != null ? heldoutElo : 1500;
-  const diff = latest.elo - refElo;
-  if (badge) badge.textContent = `${Math.round(latest.elo)} (${diff >= 0 ? '+' : ''}${Math.round(diff)} vs Held-Out · Peak ${Math.round(peakElo)})`;
+  const peakElo = Math.max(...ptsRaw.map(p => p.elo), champElo ?? -1e9);
+  if (badge) badge.textContent = `Now ${Math.round(latest.elo)} · Peak ${Math.round(peakElo)}`;
 
-  const refVals = [];
-  if (heldoutElo != null) refVals.push(heldoutElo);
-  if (stylesAvgElo != null) refVals.push(stylesAvgElo);
-  const vals = ptsRaw.map(p => p.elo).concat(refVals);
-  const minY = Math.floor((Math.min(...vals) - 40) / 50) * 50;
-  const maxY = Math.ceil((Math.max(...vals) + 40) / 50) * 50;
+  const vals = ptsRaw.map(p => p.elo);
+  if (champElo != null) vals.push(champElo);
+  const minY = Math.floor((Math.min(...vals) - 25) / 25) * 25;
+  const maxY = Math.ceil((Math.max(...vals) + 25) / 25) * 25;
   const yPos = (v) => padT + plotH * (1 - (v - minY) / Math.max(1, maxY - minY));
   const n = ptsRaw.length;
   const xPos = (i) => n === 1 ? padL + plotW / 2 : padL + (i / (n - 1)) * plotW;
@@ -818,19 +893,12 @@ function drawEloChart(svgId, history, heldoutElo = 1500, stylesAvgElo = null) {
     t.setAttribute('fill', '#64748b'); t.setAttribute('font-size', '9.5'); t.setAttribute('text-anchor', 'end');
     t.textContent = Math.round(v); svg.appendChild(t);
   }
-  if (stylesAvgElo != null) {
-    const sy = yPos(stylesAvgElo);
-    const sl = document.createElementNS(ns, 'line');
-    sl.setAttribute('x1', padL); sl.setAttribute('x2', W - padR); sl.setAttribute('y1', sy); sl.setAttribute('y2', sy);
-    sl.setAttribute('stroke', '#5eead4'); sl.setAttribute('stroke-width', '1.3'); sl.setAttribute('stroke-dasharray', '5,4');
-    svg.appendChild(sl);
-  }
-  if (heldoutElo != null) {
-    const hoy = yPos(heldoutElo);
-    const hol = document.createElementNS(ns, 'line');
-    hol.setAttribute('x1', padL); hol.setAttribute('x2', W - padR); hol.setAttribute('y1', hoy); hol.setAttribute('y2', hoy);
-    hol.setAttribute('stroke', '#fda4af'); hol.setAttribute('stroke-width', '1.6'); hol.setAttribute('stroke-dasharray', '5,4');
-    svg.appendChild(hol);
+  if (champElo != null) {
+    const cy = yPos(champElo);
+    const cl = document.createElementNS(ns, 'line');
+    cl.setAttribute('x1', padL); cl.setAttribute('x2', W - padR); cl.setAttribute('y1', cy); cl.setAttribute('y2', cy);
+    cl.setAttribute('stroke', 'rgba(56,189,248,0.65)'); cl.setAttribute('stroke-width', '1.4'); cl.setAttribute('stroke-dasharray', '5,4');
+    svg.appendChild(cl);
   }
 
   const emaVals = [];
@@ -842,22 +910,29 @@ function drawEloChart(svgId, history, heldoutElo = 1500, stylesAvgElo = null) {
 
   const coords = ptsRaw.map((p, i) => [xPos(i), yPos(p.elo), p]);
   if (coords.length >= 2) {
+    const baseY = yPos(minY);
+    const poly = document.createElementNS(ns, 'polygon');
+    const emaPtsArr = emaVals.map((v, i) => `${xPos(i).toFixed(1)},${yPos(v).toFixed(1)}`);
+    poly.setAttribute('points', `${xPos(0).toFixed(1)},${baseY.toFixed(1)} ${emaPtsArr.join(' ')} ${xPos(n - 1).toFixed(1)},${baseY.toFixed(1)}`);
+    poly.setAttribute('fill', '#f59e0b');
+    poly.setAttribute('fill-opacity', '0.09');
+    svg.appendChild(poly);
+
     const pl = document.createElementNS(ns, 'polyline');
-    pl.setAttribute('fill', 'none'); pl.setAttribute('stroke', 'rgba(253,230,138,0.52)'); pl.setAttribute('stroke-width', '1.8');
+    pl.setAttribute('fill', 'none'); pl.setAttribute('stroke', 'rgba(253,230,138,0.48)'); pl.setAttribute('stroke-width', '1.6');
     pl.setAttribute('points', coords.map(c => `${c[0].toFixed(1)},${c[1].toFixed(1)}`).join(' '));
     svg.appendChild(pl);
 
-    const emaPts = emaVals.map((v, i) => `${xPos(i).toFixed(1)},${yPos(v).toFixed(1)}`);
     const epl = document.createElementNS(ns, 'polyline');
     epl.setAttribute('fill', 'none'); epl.setAttribute('stroke', '#f59e0b'); epl.setAttribute('stroke-width', '2.5');
-    epl.setAttribute('points', emaPts.join(' '));
+    epl.setAttribute('points', emaPtsArr.join(' '));
     svg.appendChild(epl);
   }
   const showAll = n <= 80;
   for (const [x, y, p] of coords) {
     if (!showAll && !p.promoted && p !== latest) continue;
     const c = document.createElementNS(ns, 'circle');
-    c.setAttribute('cx', x); c.setAttribute('cy', y); c.setAttribute('r', p.promoted ? '4.8' : '3.3');
+    c.setAttribute('cx', x); c.setAttribute('cy', y); c.setAttribute('r', p.promoted ? '4.6' : '3.0');
     c.setAttribute('fill', p.promoted ? '#f59e0b' : '#fde68a');
     svg.appendChild(c);
   }
@@ -879,35 +954,47 @@ function drawEloChart(svgId, history, heldoutElo = 1500, stylesAvgElo = null) {
     getPoints: (idx) => {
       const p = ptsRaw[idx];
       const rows = [
-        { name: 'Global Elo', color: p.promoted ? '#f59e0b' : '#fde68a', y: yPos(p.elo), text: `${p.elo.toFixed(1)}` },
+        { name: 'Pure RL Elo', color: p.promoted ? '#f59e0b' : '#fde68a', y: yPos(p.elo), text: `${p.elo.toFixed(1)}` },
         { name: 'EMA Trend', color: '#f59e0b', y: yPos(emaVals[idx]), text: emaVals[idx].toFixed(1) },
       ];
-      if (heldoutElo != null) rows.push({ name: '🔒 Held-Out GM', color: '#fda4af', y: null, text: heldoutElo.toFixed(1) });
-      if (stylesAvgElo != null) rows.push({ name: '🎨 Train Styles Avg', color: '#5eead4', y: null, text: stylesAvgElo.toFixed(1) });
-      if (p.vs_heldout_wr != null) rows.push({ name: 'vs Held-Out GM', color: '#fda4af', y: null, text: p.vs_heldout_wr.toFixed(1) + '%' });
-      else if (p.vs_heur_wr != null) rows.push({ name: p.eval_anchor === 'heldout_gm' ? 'vs Held-Out GM' : 'vs Anchor', color: '#4ade80', y: null, text: p.vs_heur_wr.toFixed(1) + '%' });
-      if (p.vs_styles_wr != null) rows.push({ name: 'vs Train Styles', color: '#5eead4', y: null, text: p.vs_styles_wr.toFixed(1) + '%' });
+      if (champElo != null) rows.push({ name: '👑 Current Champ', color: '#38bdf8', y: null, text: champElo.toFixed(1) });
+      if (p.vs_champ_wr != null) rows.push({ name: '⚔ vs Prev Champ', color: '#38bdf8', y: null, text: p.vs_champ_wr.toFixed(1) + '%' });
+      if (p.vs_peer_wr != null) rows.push({ name: '⚔ vs Top Peers', color: '#c084fc', y: null, text: p.vs_peer_wr.toFixed(1) + '%' });
+      if (p.vs_heldout_wr != null) rows.push({ name: '🛡 GM Sanity', color: '#4ade80', y: null, text: p.vs_heldout_wr.toFixed(1) + '%' });
       return rows;
     },
   });
 }
 
-function drawArenaPctChart(svgId, history, seriesDefs) {
+function drawArenaPctChart(svgId, history, seriesDefs, opts = {}) {
   const svg = document.getElementById(svgId);
   if (!svg) return;
   svg.innerHTML = '';
   const ns = 'http://www.w3.org/2000/svg';
   const W = 600, H = 205, padL = 38, padR = 14, padT = 12, padB = 26;
   const plotW = W - padL - padR, plotH = H - padT - padB;
-  for (let yv = 0; yv <= 100; yv += 25) {
-    const y = padT + plotH * (1 - yv / 100);
+  const yMin = opts.yMin ?? 0;
+  const yMax = opts.yMax ?? 100;
+  const ticks = opts.yTicks ?? 4;
+  const yPos = (val) => padT + plotH * (1 - (Math.max(yMin, Math.min(yMax, val)) - yMin) / Math.max(1e-6, yMax - yMin));
+  for (let k = 0; k <= ticks; k++) {
+    const yv = yMin + (k / ticks) * (yMax - yMin);
+    const y = yPos(yv);
     const l = document.createElementNS(ns, 'line');
     l.setAttribute('x1', padL); l.setAttribute('x2', W - padR); l.setAttribute('y1', y); l.setAttribute('y2', y);
     l.setAttribute('stroke', '#1a263e'); svg.appendChild(l);
     const t = document.createElementNS(ns, 'text');
     t.setAttribute('x', padL - 6); t.setAttribute('y', y + 3.5);
     t.setAttribute('fill', '#64748b'); t.setAttribute('font-size', '9.5'); t.setAttribute('text-anchor', 'end');
-    t.textContent = yv + '%'; svg.appendChild(t);
+    t.textContent = Math.round(yv) + '%'; svg.appendChild(t);
+  }
+  if (opts.refLine != null && opts.refLine >= yMin && opts.refLine <= yMax) {
+    const ry = yPos(opts.refLine);
+    const rl = document.createElementNS(ns, 'line');
+    rl.setAttribute('x1', padL); rl.setAttribute('x2', W - padR); rl.setAttribute('y1', ry); rl.setAttribute('y2', ry);
+    rl.setAttribute('stroke', opts.refColor || 'rgba(148,163,184,0.45)'); rl.setAttribute('stroke-width', '1.3');
+    rl.setAttribute('stroke-dasharray', '4,4');
+    svg.appendChild(rl);
   }
   if (!history || history.length === 0) {
     const empty = document.createElementNS(ns, 'text');
@@ -919,14 +1006,17 @@ function drawArenaPctChart(svgId, history, seriesDefs) {
   }
   const n = history.length;
   const xPos = (i) => n === 1 ? padL + plotW / 2 : padL + (i / (n - 1)) * plotW;
-  const yPos = (val) => padT + plotH * (1 - Math.max(0, Math.min(100, val)) / 100);
+  const activeSeries = [];
   for (const s of seriesDefs) {
     const pts = [];
     for (let i = 0; i < n; i++) {
-      const val = history[i][s.key];
-      if (val === null || val === undefined) continue;
+      const val = s.get ? s.get(history[i], i) : history[i][s.key];
+      if (val === null || val === undefined || Number.isNaN(val)) continue;
       pts.push([xPos(i), yPos(val), val, history[i].label]);
     }
+    if (pts.length === 0) continue;
+    if (s.skipIfAllZero && pts.every(p => p[2] === 0)) continue;
+    activeSeries.push(s);
     if (pts.length >= 2) {
       const pl = document.createElementNS(ns, 'polyline');
       pl.setAttribute('fill', 'none'); pl.setAttribute('stroke', s.color); pl.setAttribute('stroke-width', s.width || '2.2');
@@ -936,7 +1026,7 @@ function drawArenaPctChart(svgId, history, seriesDefs) {
     }
     for (const [x, y] of pts) {
       const c = document.createElementNS(ns, 'circle');
-      c.setAttribute('cx', x); c.setAttribute('cy', y); c.setAttribute('r', s.r || '3.5'); c.setAttribute('fill', s.color);
+      c.setAttribute('cx', x); c.setAttribute('cy', y); c.setAttribute('r', s.r || '3.4'); c.setAttribute('fill', s.color);
       svg.appendChild(c);
     }
   }
@@ -953,15 +1043,14 @@ function drawArenaPctChart(svgId, history, seriesDefs) {
     getHeader: (idx) => {
       const h = history[idx];
       const tsStr = h.timestamp ? ` · ${fmtShortTime(h.timestamp)}` : '';
-      const ancStr = h.eval_anchor === 'heldout_gm' ? ' · 🔒 Held-Out GM' : (h.eval_anchor === 'heuristic_v2' ? ' · vs Heur v2' : (h.eval_anchor === 'heuristic' ? ' · vs v1' : ''));
-      return `${h.label}${ancStr}${tsStr}`;
+      return `${h.label}${h.promoted ? ' · 👑 PROMOTED' : ''}${tsStr}`;
     },
     getPoints: (idx) => {
       const h = history[idx];
       const rows = [];
-      for (const s of seriesDefs) {
-        const val = h[s.key];
-        if (val === null || val === undefined) continue;
+      for (const s of activeSeries) {
+        const val = s.get ? s.get(h, idx) : h[s.key];
+        if (val === null || val === undefined || Number.isNaN(val)) continue;
         rows.push({ name: s.name, color: s.color, y: yPos(val), text: Number(val).toFixed(1) + '%' });
       }
       return rows;
@@ -973,13 +1062,17 @@ function renderRolloutPanel(lb, run) {
   const steps = lb.rl_step_history || [];
   const latest = steps.length > 0 ? steps[steps.length - 1] : (run.rollout_stats || null);
   const badge = document.getElementById('rollout-step-badge');
+  const batchN = document.getElementById('rollout-batch-n');
   const strip = document.getElementById('rollout-latest-strip');
   const wrap = document.getElementById('rollout-plots-wrap');
 
+  if (latest && latest.games && batchN) {
+    batchN.textContent = String(latest.games);
+  }
   if (steps.length > 0) {
     const sNum = latest.step ?? steps.length;
     const gTxt = latest.total_games ? `${Number(latest.total_games).toLocaleString()}g` : '';
-    badge.textContent = `Step ${sNum} · ${gTxt} · ${latest.games || 384}g/step`;
+    badge.textContent = `Step ${sNum} · ${gTxt} · ${latest.games || 768}g/step`;
   } else {
     badge.textContent = '0 steps logged yet';
   }
@@ -991,8 +1084,11 @@ function renderRolloutPanel(lb, run) {
       `<strong>${stepLbl}</strong> (${latest.games}g)`,
       `Turn <strong>${(latest.avg_turn ?? 0).toFixed(2)}</strong>`,
     ];
-    if (latest.roll_h_wr != null && latest.roll_lg_wr != null) {
-      metaParts.push(`WR <span class="good">Heur ${latest.roll_h_wr.toFixed(0)}%</span> · <span style="color:#38bdf8;">League ${latest.roll_lg_wr.toFixed(0)}%</span>`);
+    if (latest.roll_lg_wr != null || latest.roll_us_wr || latest.roll_ussr_wr) {
+      const wrParts = [];
+      if (latest.roll_lg_wr != null) wrParts.push(`<span style="color:#38bdf8;">League ${latest.roll_lg_wr.toFixed(0)}%</span>`);
+      if (latest.roll_us_wr || latest.roll_ussr_wr) wrParts.push(`<span class="us">US ${(latest.roll_us_wr ?? 0).toFixed(0)}%</span>/<span class="ussr">SU ${(latest.roll_ussr_wr ?? 0).toFixed(0)}%</span>`);
+      metaParts.push(wrParts.join(' · '));
     }
     if (latest.avg_space_us != null && latest.avg_space_ussr != null) {
       metaParts.push(`Space <span class="us">${latest.avg_space_us.toFixed(1)}</span>/<span class="ussr">${latest.avg_space_ussr.toFixed(1)}</span>`);
@@ -1025,28 +1121,33 @@ function renderRolloutPanel(lb, run) {
     ? Math.max(1.5, Math.ceil((Math.max(...steps.flatMap(s => [s.ent || 0, s.vf_loss || 0, (s.kl || 0) * 10])) + 0.25) * 4) / 4)
     : 2.0;
 
+  const wrVals = steps.flatMap(r => [r.roll_lg_wr, (r.roll_us_wr || r.roll_ussr_wr) ? r.roll_us_wr : null, (r.roll_us_wr || r.roll_ussr_wr) ? r.roll_ussr_wr : null]).filter(v => v != null);
+  const wrMin = wrVals.length ? Math.max(0, Math.floor((Math.min(35, ...wrVals) - 5) / 10) * 10) : 20;
+  const wrMax = wrVals.length ? Math.min(100, Math.ceil((Math.max(65, ...wrVals) + 5) / 10) * 10) : 80;
+  const turnVals = steps.map(r => r.avg_turn).filter(v => v != null);
+  const turnMin = turnVals.length ? Math.max(1, Math.min(5, Math.floor(Math.min(...turnVals) - 0.5))) : 4;
+
   const last = steps.length > 0 ? steps[steps.length - 1] : null;
   const chartConfigs = {
     wr: {
-      title: '📈 Rollout Win Rates vs. Steps (%)',
-      live: last ? `Heur ${(last.roll_h_wr ?? 0).toFixed(0)}% · Lg ${(last.roll_lg_wr ?? 0).toFixed(0)}%` : '',
-      legend: '<span class="good">● vs Heur</span><span style="color:#38bdf8;">● vs League</span><span class="us">⋯ US %</span><span class="ussr">⋯ SU %</span>',
+      title: '⚔ Rollout League & Side Balance (%)',
+      live: last ? `Lg ${(last.roll_lg_wr ?? 0).toFixed(0)}% · US ${(last.roll_us_wr ?? 0).toFixed(0)}%/SU ${(last.roll_ussr_wr ?? 0).toFixed(0)}%` : '',
+      legend: '<span style="color:#38bdf8;">● vs League</span><span class="us">⋯ US %</span><span class="ussr">⋯ SU %</span>',
       opts: {
-        yMin: 0, yMax: 100, yTicks: 4, yFmt: v => v + '%', refLine: 50,
+        yMin: wrMin, yMax: wrMax, yTicks: 4, yFmt: v => v + '%', refLine: 50,
         series: [
-          { name: 'vs Heuristic', color: '#4ade80', width: 2.4, get: r => r.roll_h_wr, fmt: v => v.toFixed(1) + '%' },
-          { name: 'vs League', color: '#38bdf8', width: 2.2, get: r => r.roll_lg_wr, fmt: v => v.toFixed(1) + '%' },
-          { name: 'US Side Win %', color: '#60a5fa', width: 1.6, dash: '4,3', r: 2.6, get: r => (r.roll_us_wr || r.roll_ussr_wr) ? r.roll_us_wr : null, fmt: v => v.toFixed(1) + '%' },
-          { name: 'USSR Side Win %', color: '#f87171', width: 1.6, dash: '4,3', r: 2.6, get: r => (r.roll_us_wr || r.roll_ussr_wr) ? r.roll_ussr_wr : null, fmt: v => v.toFixed(1) + '%' },
+          { name: 'vs Top-3 League', color: '#38bdf8', width: 2.3, get: r => r.roll_lg_wr, fmt: v => v.toFixed(1) + '%' },
+          { name: 'US Side Win %', color: '#60a5fa', width: 1.7, dash: '4,3', r: 2.5, get: r => (r.roll_us_wr || r.roll_ussr_wr) ? r.roll_us_wr : null, fmt: v => v.toFixed(1) + '%' },
+          { name: 'USSR Side Win %', color: '#f87171', width: 1.7, dash: '4,3', r: 2.5, get: r => (r.roll_us_wr || r.roll_ussr_wr) ? r.roll_ussr_wr : null, fmt: v => v.toFixed(1) + '%' },
         ],
       },
     },
     turn: {
       title: '⏳ Avg Game Length (Turns) vs. Steps',
       live: last && last.avg_turn != null ? `Now Turn ${last.avg_turn.toFixed(2)}` : '',
-      legend: '<span style="color:#fde68a;">● Avg End Turn (1–10)</span>',
+      legend: '<span style="color:#fde68a;">● Avg End Turn</span>',
       opts: {
-        yMin: 1, yMax: 10, yTicks: 3, yFmt: v => 'T' + v.toFixed(0),
+        yMin: turnMin, yMax: 10, yTicks: Math.min(5, Math.max(3, 10 - turnMin)), yFmt: v => 'T' + v.toFixed(0),
         series: [
           { name: 'Avg Turn', color: '#fde68a', width: 2.5, area: true, get: r => r.avg_turn, fmt: v => 'Turn ' + v.toFixed(2) },
         ],
@@ -1086,13 +1187,13 @@ function renderRolloutPanel(lb, run) {
         series: [
           { name: 'Unforced D1', color: '#f97316', width: 2.4, get: getUnforcedD1, fmt: v => v.toFixed(1) + '%' },
           { name: 'Forced Trap D1', color: '#22d3ee', width: 2.4, get: getForcedD1, fmt: v => v.toFixed(1) + '%' },
-          { name: 'Held Scoring Card', color: '#c084fc', width: 2.0, get: getHeldSc, fmt: v => v.toFixed(1) + '%' },
+          { name: 'Held Scoring Card', color: '#c084fc', width: 2.0, skipIfAllZero: true, get: getHeldSc, fmt: v => v.toFixed(1) + '%' },
         ],
       },
     },
     stops: {
       title: '🎯 Stop Reasons Breakdown vs. Steps (%)',
-      live: last ? `${last.games || 384}g / step` : '',
+      live: last ? `${last.games || 768}g / step` : '',
       legend: STOP_META.map(([, lbl, col]) => `<span style="color:${col};">●${lbl}</span>`).join(''),
       opts: {
         yMin: 0, yMax: 100, yTicks: 4, yFmt: v => v + '%',
@@ -1102,27 +1203,27 @@ function renderRolloutPanel(lb, run) {
           width: (k === 'VP_TRACK' || k === 'FINAL_SCORING' || k === 'DEFCON_FORCED') ? 2.3 : 1.7,
           skipIfAllZero: true,
           get: r => srPct(r, k),
-          fmt: (v, r) => `${(normalizeStopObj(r) || {})[k] || 0}/${r.games || 384} (${v.toFixed(1)}%)`,
+          fmt: (v, r) => `${(normalizeStopObj(r) || {})[k] || 0}/${r.games || 768} (${v.toFixed(1)}%)`,
         })),
       },
     },
     ppo: {
       title: '🧠 PPO Training Health vs. Steps',
       live: last ? `Ent ${(last.ent ?? 0).toFixed(3)} · VF ${(last.vf_loss ?? 0).toFixed(3)}` : '',
-      legend: '<span style="color:#38bdf8;">● Policy Entropy</span><span style="color:#f59e0b;">● Value Loss</span><span style="color:#a855f7;">● Ref KL (×10)</span>',
+      legend: '<span style="color:#38bdf8;">● Policy Entropy</span><span style="color:#f59e0b;">● Value Loss</span><span style="color:#a855f7;">● KL (×10)</span>',
       opts: {
         yMin: 0, yMax: ppoMax, yTicks: 4, yFmt: v => v.toFixed(2),
         series: [
           { name: 'Policy Entropy', color: '#38bdf8', width: 2.4, get: r => r.ent, fmt: v => v.toFixed(4) },
           { name: 'Value Loss', color: '#f59e0b', width: 2.3, get: r => r.vf_loss, fmt: v => v.toFixed(4) },
-          { name: 'Ref KL (×10)', color: '#a855f7', width: 1.8, skipIfAllZero: true, get: r => r.kl != null ? r.kl * 10 : null, fmt: (v, r) => (r.kl ?? 0).toFixed(4) },
+          { name: 'KL (×10)', color: '#a855f7', width: 1.8, skipIfAllZero: true, get: r => r.kl != null ? r.kl * 10 : null, fmt: (v, r) => (r.kl ?? 0).toFixed(4) },
         ],
       },
     },
   };
 
   wrap.innerHTML = '';
-  const keysToShow = rolloutTab === 'all' ? ['wr', 'turn', 'space', 'milops', 'd1', 'stops'] : [rolloutTab];
+  const keysToShow = rolloutTab === 'all' ? ['wr', 'd1', 'ppo', 'turn', 'space', 'milops'] : [rolloutTab];
   const isLarge = keysToShow.length === 1;
   const grid = document.createElement('div');
   grid.className = isLarge ? '' : 'charts-3';
@@ -1161,16 +1262,13 @@ function renderAll() {
   document.getElementById('run-bar').style.width = (totR > 0 ? Math.min(100, (curR / totR) * 100) : 0) + '%';
 
   // GPU
-  document.getElementById('gpu-name').textContent = gpu.name || 'CPU';
-  document.getElementById('gpu-util').textContent = gpu.util_pct !== undefined ? gpu.util_pct + '%' : '—';
-  document.getElementById('gpu-mem').textContent = gpu.mem_used_gb !== undefined ? `${gpu.mem_used_gb} / ${gpu.mem_total_gb} GB` : '—';
+  renderGpu(gpu);
 
   // Sort checkpoints strictly by Elo rank
   const allEntries = Object.values(lb.checkpoints || {});
-  const activeCount = allEntries.filter(e => e.status !== 'PRUNED').length;
   const diskFiles = allEntries.filter(e => e.status !== 'PRUNED' && !isNonModel(e));
   const totalMb = diskFiles.reduce((acc, e) => acc + (e.size_mb || 0), 0);
-  document.getElementById('disk-summary').textContent = `On disk: ${diskFiles.length} checkpoints (${totalMb.toFixed(0)} MB)`;
+  document.getElementById('disk-summary').textContent = `On disk: ${diskFiles.length} checkpoints (${(totalMb / 1024).toFixed(2)} GB)`;
 
   const rankScore = (e) => e.elo != null ? e.elo : (e.vs_heur_wr != null ? 1100 + e.vs_heur_wr * 6 : -1e6);
   allEntries.sort((a, b) => {
@@ -1179,15 +1277,25 @@ function renderAll() {
     return (b.vs_heldout_wr ?? b.vs_heur_wr ?? -1) - (a.vs_heldout_wr ?? a.vs_heur_wr ?? -1);
   });
 
-  const heldoutEntry = (lb.checkpoints || {})['heldout_gm'];
-  const heldoutElo = (heldoutEntry && heldoutEntry.elo) ? heldoutEntry.elo : 1500;
-  const styleEntries = allEntries.filter(e => e.status === 'TRAIN_STYLE' && e.elo != null);
-  const stylesAvgElo = styleEntries.length ? (styleEntries.reduce((a, b) => a + b.elo, 0) / styleEntries.length) : null;
+  // Deduplicate Pure-RL checkpoints once for Spotlight, Leaderboard, H2H, and Trace Inspector
+  const preferredAlias = {};
+  for (const e of allEntries) {
+    if (e.status === 'PRUNED' || isNonModel(e) || !e.source_key) continue;
+    if ((e.file || '').includes('champion')) preferredAlias[e.source_key] = e.key;
+    else if (e.status === 'MILESTONE' && !(e.source_key in preferredAlias)) preferredAlias[e.source_key] = e.key;
+  }
+  const rlRows = allEntries.filter(e => {
+    if (e.status === 'PRUNED' || isNonModel(e)) return false;
+    const btId = e.source_key || e.key;
+    if (btId in preferredAlias && preferredAlias[btId] !== e.key) return false;
+    return true;
+  });
 
-  // Champion Spotlight (top RL neural model)
-  const topActiveModel = allEntries.find(e => e.status !== 'PRUNED' && !isNonModel(e));
-  const topOverall = allEntries.find(e => e.status !== 'PRUNED');
+  // Champion Spotlight (top Pure-RL neural model)
+  const topActiveModel = rlRows[0] || null;
+  const runnerUpModel = rlRows[1] || null;
   const champ = topActiveModel;
+  const gmReg = lb.gm_regression || null;
   if (champ) {
     document.getElementById('champ-name').textContent = '👑 ' + cleanTitle(champ);
     const gTxt = champ.total_games ? ` · ${champ.total_games.toLocaleString()}g` : '';
@@ -1195,32 +1303,60 @@ function renderAll() {
     document.getElementById('champ-stage').textContent = `${champ.stage}${gTxt}${cTs ? ' · ' + fmtShortTime(cTs) : ''}`;
     document.getElementById('champ-elo').textContent = champ.elo != null
       ? `${Math.round(champ.elo)}${champ.elo_se ? ' ±' + Math.round(champ.elo_se) : ''}` : '—';
-    const refB = heldoutElo;
-    const refNm = 'Held-Out GM';
-    const delta = champ.elo != null ? Math.round(champ.elo - refB) : null;
-    const gCntTxt = champ.eval_games ? ` · ${champ.eval_games}g` : '';
-    document.getElementById('champ-elo-delta').innerHTML = delta != null
-      ? `<span class="${delta >= 0 ? 'good' : 'bad'}">${delta >= 0 ? '+' : ''}${delta} vs ${refNm}</span><span class="muted">${gCntTxt}</span>` : '—';
+    const leadDelta = (champ.elo != null && runnerUpModel && runnerUpModel.elo != null)
+      ? Math.round(champ.elo - runnerUpModel.elo) : null;
+    const gCntTxt = champ.eval_games ? ` · ${champ.eval_games}g RL` : '';
+    document.getElementById('champ-elo-delta').innerHTML = leadDelta != null
+      ? `<span class="good">+${leadDelta} vs #2</span><span class="muted">${gCntTxt}</span>`
+      : `<span class="muted">Rank #1${gCntTxt}</span>`;
 
-    const cHo = champ.vs_heldout_wr;
-    document.getElementById('champ-wr').textContent = fmtPct(cHo);
+    // Standalone Held-Out GM Regression Sanity Test (strictly NOT in Elo)
+    const regWr = (gmReg && gmReg.wr != null) ? gmReg.wr : champ.vs_heldout_wr;
+    const regUs = (gmReg && gmReg.us_wr != null) ? gmReg.us_wr : champ.vs_heldout_us;
+    const regSu = (gmReg && gmReg.ussr_wr != null) ? gmReg.ussr_wr : champ.vs_heldout_ussr;
+    const wrEl = document.getElementById('champ-wr');
+    if (wrEl) {
+      wrEl.textContent = fmtPct(regWr);
+      wrEl.style.color = regWr == null ? '#94a3b8' : (regWr >= 75 ? '#4ade80' : (regWr >= 60 ? '#fbbf24' : '#f87171'));
+    }
     document.getElementById('champ-sides').innerHTML =
-      (champ.vs_heldout_us != null && champ.vs_heldout_ussr != null)
-        ? `<span class="us">US ${champ.vs_heldout_us.toFixed(0)}%</span> · <span class="ussr">SU ${champ.vs_heldout_ussr.toFixed(0)}%</span>` : 'unseen eval';
+      (regUs != null && regSu != null)
+        ? `<span class="us">US ${regUs.toFixed(0)}%</span> · <span class="ussr">SU ${regSu.toFixed(0)}%</span> · <span class="muted">sanity only</span>`
+        : 'regression only · not in Elo';
 
-    const cSt = champ.vs_styles_wr;
-    document.getElementById('champ-styles').textContent = fmtPct(cSt);
-    if (cHo != null && cSt != null) {
-      const gap = cHo - cSt;
-      document.getElementById('champ-gen-gap').innerHTML =
-        `Gen gap: <span class="${gap >= -5 ? 'good' : 'bad'}">${gap >= 0 ? '+' : ''}${gap.toFixed(1)}%</span>`;
+    const tLive = lb.tournament || {};
+    const tMat = tLive.matrix || {};
+    const tGMat = tLive.games_matrix || {};
+    const tChampKey = (tLive.ranked && tLive.ranked.includes(champ.key))
+      ? champ.key
+      : ((tLive.ranked || []).find(rk => rk === champ.source_key) || lb.champion || champ.key);
+    let peerWins = 0, peerGames = 0, peerCount = 0;
+    for (const rk of (tLive.ranked || [])) {
+      if (rk === tChampKey || rk === 'heldout_gm') continue;
+      const entRk = (lb.checkpoints || {})[rk];
+      if (entRk && isNonModel(entRk)) continue;
+      const wr = tMat[`${tChampKey}||${rk}`];
+      const g = tGMat[`${tChampKey}||${rk}`];
+      if (wr != null && g > 0) {
+        peerWins += (wr / 100.0) * g;
+        peerGames += g;
+        peerCount += 1;
+      }
+    }
+    const vcEl = document.getElementById('champ-vs-champ');
+    const vcSub = document.getElementById('champ-vs-sub');
+    if (peerGames > 0) {
+      if (vcEl) vcEl.textContent = fmtPct((100.0 * peerWins) / peerGames);
+      if (vcSub) vcSub.textContent = `${peerCount} peer${peerCount === 1 ? '' : 's'} · ${peerGames}g H2H`;
     } else {
-      document.getElementById('champ-gen-gap').textContent = '5 v4 GM styles';
+      if (vcEl) vcEl.textContent = '—';
+      if (vcSub) vcSub.textContent = 'awaiting RL H2H';
     }
 
+    const unfVal = champ.unforced_d1_pct != null ? champ.unforced_d1_pct : champ.defcon1_pct;
     const fTxt = champ.forced_d1_pct != null ? fmtPct(champ.forced_d1_pct) : '—';
     document.getElementById('champ-traps').innerHTML =
-      `<span class="${(champ.defcon1_pct ?? 99) <= 10 ? 'good' : 'bad'}">${fmtPct(champ.defcon1_pct)}</span> <span class="muted">/</span> <span class="good">${fTxt}</span>`;
+      `<span class="${(unfVal ?? 99) <= 5 ? 'good' : 'bad'}">${fmtPct(unfVal)}</span> <span class="muted">/</span> <span class="good">${fTxt}</span>`;
     document.getElementById('champ-milops').innerHTML =
       (champ.avg_milops_loss_us != null && champ.avg_milops_loss_ussr != null)
         ? `MilOps <span class="us">${champ.avg_milops_loss_us.toFixed(1)}</span>/<span class="ussr">${champ.avg_milops_loss_ussr.toFixed(1)}</span> · T${(champ.avg_turn ?? 0).toFixed(1)}`
@@ -1228,27 +1364,33 @@ function renderAll() {
     document.getElementById('champ-stops-strip').innerHTML = renderStopChipsHtml(normalizeStopObj(champ), true);
   }
 
-  // Arena Gate Charts (filter generalization chart to heldout_gm gates once available, else fallback!)
-  drawEloChart('chart-elo', lb.history, heldoutElo, stylesAvgElo);
-  const hoHist = (lb.history || []).filter(h => h.eval_anchor === 'heldout_gm' || h.vs_heldout_wr != null);
-  const wrHist = hoHist.length >= 2 ? hoHist : (lb.history || []);
-  drawArenaPctChart('chart-wr', wrHist, [
-    { key: hoHist.length >= 2 ? 'vs_heldout_wr' : 'vs_heur_wr', name: hoHist.length >= 2 ? '🔒 Held-Out GM' : 'vs Anchor', color: '#fda4af', width: 2.6, r: 4.0 },
-    { key: 'vs_styles_wr', name: '🎨 Train Styles Avg', color: '#5eead4', width: 2.4, r: 3.8 },
-    { key: 'vs_heur_us', name: 'US', color: '#60a5fa', width: 1.5, dash: '4,3', r: 2.6 },
-    { key: 'vs_heur_ussr', name: 'USSR', color: '#f87171', width: 1.5, dash: '4,3', r: 2.6 },
-  ]);
-  drawArenaPctChart('chart-traps', lb.history, [
-    { key: 'defcon1_pct', name: 'Self DEFCON-1', color: '#f97316', width: 2.4, r: 3.8 },
-    { key: 'forced_d1_pct', name: 'Forced Opp D1 Trap', color: '#4ade80', width: 2.2, r: 3.6 },
-    { key: 'held_sc_pct', name: 'Held Scoring', color: '#c084fc', width: 2.0, r: 3.3 },
-  ]);
+  // Arena Gate Charts (100% Pure RL — Held-Out GM sunsetted from all charts)
+  drawEloChart('chart-elo', lb.history, champ ? champ.elo : null);
+  const hArr = lb.history || [];
+  const h2hVals = hArr.flatMap(h => [h.vs_champ_wr, h.vs_peer_wr, h.vs_champ_us, h.vs_champ_ussr]).filter(v => v != null);
+  const h2hMin = h2hVals.length ? Math.max(0, Math.floor((Math.min(35, ...h2hVals) - 5) / 10) * 10) : 20;
+  const h2hMax = h2hVals.length ? Math.min(100, Math.ceil((Math.max(65, ...h2hVals) + 5) / 10) * 10) : 80;
+  drawArenaPctChart('chart-wr', hArr, [
+    { key: 'vs_champ_wr', name: '⚔ vs Prev Champ', color: '#38bdf8', width: 2.6, r: 3.8 },
+    { key: 'vs_peer_wr', name: '⚔ vs Top Peers', color: '#c084fc', width: 2.2, r: 3.4 },
+    { key: 'vs_champ_us', name: 'US vs Champ', color: '#60a5fa', width: 1.5, dash: '4,3', r: 2.5 },
+    { key: 'vs_champ_ussr', name: 'SU vs Champ', color: '#f87171', width: 1.5, dash: '4,3', r: 2.5 },
+  ], { yMin: h2hMin, yMax: h2hMax, refLine: 50 });
+
+  const d1Vals = hArr.flatMap(h => [h.unforced_d1_pct, h.defcon1_pct, h.forced_d1_pct, h.held_sc_pct]).filter(v => v != null);
+  const d1Max = Math.max(25, Math.min(100, Math.ceil((Math.max(15, ...d1Vals) + 3) / 10) * 10));
+  drawArenaPctChart('chart-traps', hArr, [
+    { key: 'unforced_d1_pct', name: 'Unforced Self D1', color: '#f97316', width: 2.5, r: 3.6, get: h => h.unforced_d1_pct != null ? h.unforced_d1_pct : h.defcon1_pct },
+    { key: 'defcon1_pct', name: 'Total Self D1', color: '#fb7185', width: 1.5, dash: '4,3', r: 2.4 },
+    { key: 'forced_d1_pct', name: 'Forced Opp D1 Trap', color: '#4ade80', width: 2.3, r: 3.6 },
+    { key: 'held_sc_pct', name: 'Held Scoring', color: '#c084fc', width: 1.9, r: 3.0, skipIfAllZero: true },
+  ], { yMin: 0, yMax: d1Max });
 
   // Unified RL Rollout Batch (vs. RL Steps)
   renderRolloutPanel(lb, run);
 
-  // Sync Game Trace Inspector dropdowns (clean: Active RL + Held-Out GM + 4 Strong Styles)
-  const activeCkpts = allEntries.filter(e => e.status !== 'PRUNED' && !isNonModel(e));
+  // Sync Game Trace Inspector dropdowns (defaults Champion vs #2 RL)
+  const activeCkpts = rlRows;
   const ckptSig = activeCkpts.map(e => e.path).join('|');
   for (const selId of ['trace-us', 'trace-ussr']) {
     const sel = document.getElementById(selId);
@@ -1259,78 +1401,49 @@ function renderAll() {
       const prefix = selId === 'trace-us' ? 'US: ' : 'USSR: ';
       sel.innerHTML =
         activeCkpts.map(e => `<option value="${esc(e.path)}">${prefix}${e.is_champion ? '👑 ' : ''}${esc(cleanTitle(e))}${e.total_games ? ' (' + e.total_games.toLocaleString() + 'g)' : ''}</option>`).join('') +
-        `<option value="heldout_gm">${prefix}🔒 Held-Out Apex GM (v4)</option>` +
-        `<option value="style_defcon">${prefix}🥷 DEFCON Ninja & Trap Master (v4)</option>` +
-        `<option value="style_sankt">${prefix}🎯 Sankt Ops & Thailand Pivot (v4)</option>` +
-        `<option value="style_aggro">${prefix}🎨 Blitz Tempo & Pressure (v4)</option>` +
-        `<option value="style_control">${prefix}🎨 Fortress & Control Grinder (v4)</option>` +
-        `<option value="style_realign">${prefix}🎨 Ken Watson Realign & 3rd-World (v4)</option>` +
+        `<option value="heldout_gm">${prefix}🛡 Held-Out GM (Sanity Bot)</option>` +
         `<option value="random">${prefix}Random</option>`;
       if ([...sel.options].some(o => o.value === prevVal)) sel.value = prevVal;
-      else if (selId === 'trace-ussr') sel.value = 'heldout_gm';
+      else if (selId === 'trace-ussr') sel.value = activeCkpts.length >= 2 ? activeCkpts[1].path : 'heldout_gm';
     }
   }
 
-  // Cleaned-Up Checkpoint Leaderboard Table (Single Source of Truth, Zero Champion/Milestone Duplication)
-  const showPruned = document.getElementById('show-pruned').checked;
-  const preferredAlias = {};
-  for (const e of allEntries) {
-    if (e.status === 'PRUNED' || !e.source_key) continue;
-    if ((e.file || '').includes('champion')) preferredAlias[e.source_key] = e.key;
-    else if (e.status === 'MILESTONE' && !(e.source_key in preferredAlias)) preferredAlias[e.source_key] = e.key;
-  }
-  const deduped = allEntries.filter(e => {
-    if (e.key === 'heuristic' || e.key === 'heuristic_v2' || e.key === 'heuristic_v3') return false;
-    const btId = e.source_key || e.key;
-    if (btId in preferredAlias && preferredAlias[btId] !== e.key) return false;
-    return true;
-  });
-  const visible = (showPruned ? deduped : deduped.filter(e => e.status !== 'PRUNED')).map((e, idx) => ({ e, eloRank: idx + 1 }));
+  // Pure RL Top-8 Elo Leaderboard (zero baseline / Held-Out GM rows!)
+  const visible = rlRows.map((e, idx) => ({ e, eloRank: idx + 1 }));
   const sortMode = (document.getElementById('lb-sort') || {}).value || 'elo';
   if (sortMode === 'newest') {
-    visible.sort((a, b) => (isNonModel(a.e) - isNonModel(b.e)) || ((getEntryTime(b.e) || 0) - (getEntryTime(a.e) || 0)));
+    visible.sort((a, b) => (getEntryTime(b.e) || 0) - (getEntryTime(a.e) || 0));
   } else if (sortMode === 'oldest') {
-    visible.sort((a, b) => (isNonModel(a.e) - isNonModel(b.e)) || ((getEntryTime(a.e) || 0) - (getEntryTime(b.e) || 0)));
+    visible.sort((a, b) => (getEntryTime(a.e) || 0) - (getEntryTime(b.e) || 0));
   }
-  document.getElementById('lb-count').textContent = `${visible.length} entries · 5 v4 train styles + 1 🔒 held-out Apex GM`;
+  const rlVisCount = rlRows.length;
+  document.getElementById('lb-count').textContent = `Top ${rlVisCount} Pure-RL checkpoint${rlVisCount === 1 ? '' : 's'} (RL-vs-RL Bradley-Terry Elo · Top 3 feed League)`;
 
+  const champEloRef = topActiveModel && topActiveModel.elo != null ? topActiveModel.elo : null;
   const tbody = document.getElementById('lb-tbody');
   tbody.innerHTML = visible.map(({ e, eloRank }) => {
-    const isTopOverall = topOverall && e.key === topOverall.key && !isNonModel(e);
     const isBestModel = topActiveModel && e.key === topActiveModel.key;
     const isOpen = expandedCkptKey === e.key;
-    const rowCls = `lb-row ${isBestModel ? 'row-champ' : (e.status === 'PRUNED' ? 'row-pruned' : '')}`;
+    const rowCls = `lb-row ${isBestModel ? 'row-champ' : ''}`;
 
-    const stPill = isTopOverall
-      ? '<span class="pill champ">👑 WINNER</span>'
-      : (isBestModel
-          ? '<span class="pill champ">⭐ BEST RL</span>'
-          : (e.status === 'HELDOUT'
-              ? '<span class="pill heldout">🔒 HELD-OUT</span>'
-              : (e.status === 'TRAIN_STYLE'
-                  ? '<span class="pill style">🎨 TRAIN STYLE</span>'
-                  : (e.status === 'BASELINE'
-                      ? '<span class="pill base">LEGACY BASE</span>'
-                      : (e.status === 'MILESTONE'
-                          ? '<span class="pill milestone">🏛 MILESTONE</span>'
-                          : (e.status === 'PRUNED' ? '<span class="pill pruned">PRUNED</span>' : '<span class="pill active">ACTIVE RL</span>'))))));
+    const stPill = isBestModel
+      ? '<span class="pill champ">👑 CHAMPION</span>'
+      : (e.status === 'MILESTONE'
+          ? '<span class="pill milestone">🏛 MILESTONE</span>'
+          : (eloRank <= 3 ? '<span class="pill active">⚔ LEAGUE TOP-3</span>' : '<span class="pill active">ACTIVE RL</span>'));
 
     const metaParts = [stPill];
-    if (e.total_games != null && !isNonModel(e)) metaParts.push(`<span class="num">${e.total_games.toLocaleString()}g</span>`);
-    if (!isNonModel(e)) metaParts.push(e.size_mb ? `<span class="num">${e.size_mb.toFixed(0)} MB</span>` : '<span>deleted</span>');
-    else if (e.status === 'HELDOUT') metaParts.push('<span style="color:#fda4af;">unseen generalization eval</span>');
-    else if (e.status === 'TRAIN_STYLE') metaParts.push('<span style="color:#5eead4;">PFSP elite training pool</span>');
-    else metaParts.push('<span>fixed Elo scale anchor</span>');
+    if (e.total_games != null) metaParts.push(`<span class="num">${e.total_games.toLocaleString()}g</span>`);
+    metaParts.push(e.size_mb ? `<span class="num">${e.size_mb.toFixed(0)} MB</span>` : '<span>deleted</span>');
 
-    const ts = isNonModel(e) ? null : getEntryTime(e);
-    const fullTs = ts ? new Date(ts * 1000).toLocaleString() : 'Fixed bot';
+    const ts = getEntryTime(e);
+    const fullTs = ts ? new Date(ts * 1000).toLocaleString() : '—';
     const createdCell = ts
       ? `<div class="num" title="${esc(fullTs)}" style="white-space:nowrap;">${fmtShortTime(ts)}</div><div class="muted" style="font-size:10px;">${fmtAge(ts)}</div>`
       : '<span class="muted">—</span>';
 
-    const refEloRow = heldoutElo;
-    const eloDelta = (e.elo != null && e.key !== 'heldout_gm')
-      ? Math.round(e.elo - refEloRow) : null;
+    const eloDelta = (e.elo != null && champEloRef != null && !isBestModel)
+      ? Math.round(e.elo - champEloRef) : null;
     const seTxt = (e.elo_se != null && e.elo_se > 0) ? `±${Math.round(e.elo_se)}` : '';
     const egTxt = e.eval_games ? `${e.eval_games}g` : '';
     const uncSub = (seTxt || egTxt)
@@ -1338,38 +1451,31 @@ function renderAll() {
       : '';
     const eloCell = e.elo != null
       ? `<div class="num" style="font-weight:800;color:#fde68a;font-size:13.5px;">${Math.round(e.elo)}</div>` +
-        (e.key === 'heldout_gm'
-          ? '<div style="font-size:10px;color:#fda4af;">target bar</div>'
-          : (e.key === 'heuristic'
-              ? '<div class="muted" style="font-size:10px;">zero-point</div>'
-              : (eloDelta != null ? `<div class="num ${eloDelta >= 0 ? 'good' : 'bad'}" style="font-size:10px;">${eloDelta >= 0 ? '+' : ''}${eloDelta} vs GM</div>` : ''))) +
+        (isBestModel
+          ? '<div style="font-size:10px;color:#fcd34d;">👑 #1 RL</div>'
+          : (eloDelta != null ? `<div class="num muted" style="font-size:10px;">${eloDelta >= 0 ? '+' : ''}${eloDelta} vs #1</div>` : '')) +
         uncSub
       : '<span class="muted">—</span>';
 
-    // Column 1: Strictly Unseen Held-Out GM Win Rate
-    const wrHo = e.key === 'heldout_gm' ? null : e.vs_heldout_wr;
-    const hoUs = e.vs_heldout_us;
-    const hoSu = e.vs_heldout_ussr;
-    const hoCell = e.key === 'heldout_gm'
-      ? '<span style="color:#fda4af;font-size:11px;font-weight:600;">🔒 Unseen Benchmark</span>'
-      : (wrHo != null
-          ? `<div class="num" style="white-space:nowrap;"><strong style="color:#fda4af;">${fmtPct(wrHo)}</strong><div class="bar-mini"><div style="width:${Math.min(100, wrHo)}%;background:#f43f5e;"></div></div></div>` +
-            ((hoUs != null && hoSu != null) ? `<div class="num" style="font-size:10px;margin-top:2px;"><span class="us">US ${hoUs.toFixed(0)}%</span> · <span class="ussr">SU ${hoSu.toFixed(0)}%</span></div>` : '')
-          : '<span class="muted">—</span>');
-
-    // Column 2: Seen Train Styles Avg Win Rate (+ Generalization Gap badge!)
-    const wrSt = e.vs_styles_wr;
-    const genGapTxt = (wrHo != null && wrSt != null && !isNonModel(e))
-      ? (() => {
-          const g = wrHo - wrSt;
-          return `<div class="num muted" style="font-size:9.5px;margin-top:2px;">gap <span class="${g >= -5 ? 'good' : 'bad'}">${g >= 0 ? '+' : ''}${g.toFixed(0)}%</span></div>`;
-        })()
-      : '';
-    const stCell = e.status === 'TRAIN_STYLE'
-      ? (wrSt != null ? `<div class="num"><strong style="color:#5eead4;">${fmtPct(wrSt)}</strong> <span class="muted" style="font-size:9.5px;">vs 4 peers</span></div>` : '<span class="muted">style peer</span>')
-      : (wrSt != null
-          ? `<div class="num" style="white-space:nowrap;"><strong style="color:#5eead4;">${fmtPct(wrSt)}</strong><div class="bar-mini"><div style="width:${Math.min(100, wrSt)}%;background:#14b8a6;"></div></div></div>${genGapTxt}`
-          : '<span class="muted">—</span>');
+    // Live direct H2H win rate vs CURRENT #1 Champion (always updates when #1 changes!)
+    const tRow = lb.tournament || {};
+    const matRow = tRow.matrix || {};
+    const gMatRow = tRow.games_matrix || {};
+    const champRefKey = topActiveModel
+      ? ((tRow.ranked && tRow.ranked.includes(topActiveModel.key))
+          ? topActiveModel.key
+          : ((tRow.ranked || []).find(rk => rk === topActiveModel.source_key) || lb.champion || topActiveModel.key))
+      : lb.champion;
+    const rowMatKey = (tRow.ranked && tRow.ranked.includes(e.key))
+      ? e.key
+      : ((tRow.ranked || []).find(rk => rk === e.source_key) || e.key);
+    const liveH2hWr = (champRefKey && rowMatKey !== champRefKey) ? matRow[`${rowMatKey}||${champRefKey}`] : null;
+    const liveH2hG = (champRefKey && rowMatKey !== champRefKey) ? gMatRow[`${rowMatKey}||${champRefKey}`] : null;
+    const stCell = isBestModel
+      ? '<span class="pill champ">👑 CURRENT #1</span>'
+      : (liveH2hWr != null
+          ? `<div class="num" style="white-space:nowrap;"><strong style="color:${liveH2hWr >= 50 ? '#4ade80' : '#38bdf8'};">${fmtPct(liveH2hWr)}</strong><div class="bar-mini"><div style="width:${Math.min(100, liveH2hWr)}%;background:${liveH2hWr >= 50 ? '#22c55e' : '#38bdf8'};"></div></div></div><div class="muted num" style="font-size:9.5px;margin-top:2px;">${liveH2hG ? liveH2hG + 'g' : ''} direct H2H</div>`
+          : '<span class="muted" style="font-size:11px;">—</span><div class="muted" style="font-size:9.5px;">no direct H2H</div>');
 
     const turnCell = e.avg_turn != null ? `<strong class="num">T${e.avg_turn.toFixed(1)}</strong>` : '<span class="muted">—</span>';
     const spaceCell = (e.avg_space_us != null && e.avg_space_ussr != null)
@@ -1380,12 +1486,13 @@ function renderAll() {
       : '<span class="muted">—</span>';
 
     const forcedVal = e.forced_d1_pct != null ? e.forced_d1_pct : e.opp_d1_pct;
+    const unfRow = e.unforced_d1_pct != null ? e.unforced_d1_pct : e.defcon1_pct;
     const selfTip = e.unforced_d1_pct != null
       ? `Self D1: ${fmtPct(e.defcon1_pct)} (Unforced ${fmtPct(e.unforced_d1_pct)}, Trapped ${fmtPct(e.trapped_d1_pct ?? 0)})`
       : 'Self DEFCON-1 loss rate';
     const d1Cell =
-      `<div class="num" style="white-space:nowrap;" title="${esc(selfTip)}">Self <strong class="${(e.defcon1_pct ?? 99) <= 10 ? 'good' : 'bad'}">${fmtPct(e.defcon1_pct)}</strong> · Trap <strong class="${(forcedVal ?? 0) > 0 ? 'good' : 'muted'}">${fmtPct(forcedVal)}</strong></div>` +
-      `<div class="num muted" style="font-size:10.5px;margin-top:2px;">Held SC <strong class="${(e.held_sc_pct ?? 99) <= 5 ? 'good' : 'mid'}">${fmtPct(e.held_sc_pct)}</strong></div>`;
+      `<div class="num" style="white-space:nowrap;" title="${esc(selfTip)}">Unf <strong class="${(unfRow ?? 99) <= 5 ? 'good' : 'bad'}">${fmtPct(unfRow)}</strong> · Trap <strong class="${(forcedVal ?? 0) > 0 ? 'good' : 'muted'}">${fmtPct(forcedVal)}</strong></div>` +
+      `<div class="num muted" style="font-size:10.5px;margin-top:2px;">Total D1 ${fmtPct(e.defcon1_pct)} · SC <strong class="${(e.held_sc_pct ?? 99) <= 5 ? 'good' : 'mid'}">${fmtPct(e.held_sc_pct)}</strong></div>`;
 
     let detailRow = '';
     if (isOpen) {
@@ -1393,15 +1500,11 @@ function renderAll() {
       const unforcedDetail = e.unforced_d1_pct != null
         ? `Self D1 breakdown: <strong>Unforced ${fmtPct(e.unforced_d1_pct)}</strong> · Trapped ${fmtPct(e.trapped_d1_pct ?? 0)} | Enemy D1: <strong>Forced Trap ${fmtPct(e.forced_d1_pct ?? 0)}</strong> (Total Enemy D1: ${fmtPct(e.opp_d1_pct ?? 0)})`
         : 'Detailed forced/unforced breakdown available on checkpoints evaluated with v2 telemetry.';
+      const gmNote = e.vs_heldout_wr != null
+        ? `<div class="muted num" style="font-size:10.5px;margin-top:5px;">🛡 GM Regression Sanity Check (excluded from Elo): <strong style="color:${e.vs_heldout_wr >= 75 ? '#4ade80' : '#fbbf24'};">${fmtPct(e.vs_heldout_wr)}</strong>${(e.vs_heldout_us != null && e.vs_heldout_ussr != null) ? ` (US ${e.vs_heldout_us.toFixed(0)}% · SU ${e.vs_heldout_ussr.toFixed(0)}%)` : ''}</div>`
+        : '';
       const winStr = (e.win_reasons && Object.keys(e.win_reasons).length)
         ? `<div class="muted" style="font-size:11px;margin-top:6px;">Wins by stop reason: ${Object.entries(e.win_reasons).map(([k, v]) => `<strong>${k.replace(/_/g, ' ')}</strong> (${v})`).join(' · ')}</div>`
-        : '';
-      const styleChips = (e.vs_style_map && Object.keys(e.vs_style_map).length)
-        ? `<div class="stop-chips" style="margin-bottom:7px;"><span class="muted" style="font-size:10.5px;align-self:center;">Per-Style WR:</span> ` +
-          Object.entries(e.vs_style_map).map(([sk, swr]) =>
-            `<span class="stop-chip num" style="border-color:rgba(20,184,166,0.55);"><span style="color:#5eead4;font-weight:700;">${esc(STYLE_LABELS[sk] || sk)}</span> <strong>${Number(swr).toFixed(1)}%</strong></span>`
-          ).join('') +
-          `</div>`
         : '';
       const fpChips = (e.style_stats && Object.keys(e.style_stats).length)
         ? `<div class="stop-chips" style="margin-bottom:7px;"><span class="muted" style="font-size:10.5px;align-self:center;">9D Playstyle:</span> ` +
@@ -1415,27 +1518,27 @@ function renderAll() {
           `<span class="stop-chip num">AR7 Flips <strong>${e.style_stats.late_ar_bg_flips}</strong></span>` +
           `</div>`
         : '';
-      detailRow = `<tr class="detail-row"><td colspan="10">
+      detailRow = `<tr class="detail-row"><td colspan="9">
         <div style="display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;font-size:11px;margin-bottom:7px;">
           <div>${unforcedDetail}</div>
           <div class="muted" style="font-family:monospace;">${esc(e.path || e.file || e.key)} · ${esc(e.stage || '')}</div>
         </div>
-        ${styleChips}
         ${fpChips}
         <div class="stop-chips">${sr ? renderStopChipsHtml(sr, false) : '<span class="muted" style="font-size:11px;">No per-reason counts saved for this entry.</span>'}</div>
         ${winStr}
+        ${gmNote}
       </td></tr>`;
     }
 
+    const rankCls = eloRank === 1 ? 'r1' : (eloRank === 2 ? 'r2' : (eloRank === 3 ? 'r3' : ''));
     return `<tr class="${rowCls}" onclick="toggleCkptDetail('${esc(e.key).replace(/'/g, "\\'")}')">
-      <td><span class="rank-badge num ${eloRank === 1 ? 'r1' : ''}">#${eloRank}</span></td>
+      <td><span class="rank-badge num ${rankCls}">#${eloRank}</span></td>
       <td>
         <div class="ckpt-title" title="${esc(e.path || e.file || '')}"><span class="caret ${isOpen ? 'open' : ''}">▶</span> ${esc(cleanTitle(e))}</div>
         <div class="ckpt-meta">${metaParts.join(' <span style="color:#334155;">·</span> ')}</div>
       </td>
       <td>${createdCell}</td>
       <td class="r">${eloCell}</td>
-      <td>${hoCell}</td>
       <td>${stCell}</td>
       <td class="r">${turnCell}</td>
       <td class="r">${spaceCell}</td>
@@ -1444,20 +1547,31 @@ function renderAll() {
     </tr>${detailRow}`;
   }).join('');
 
-  // Round-Robin H2H Matrix (only visible when tournament data exists)
+  // Round-Robin Pure-RL H2H Matrix (strictly excludes heldout_gm & baselines!)
   const h2hSec = document.getElementById('h2h-section');
   const t = lb.tournament || {};
-  if (t.ranked && t.ranked.length >= 2) {
+  const rlRanked = (t.ranked || []).filter(k => {
+    if (k === 'heldout_gm' || k === 'heuristic' || k === 'random' || k.startsWith('style_')) return false;
+    const ent = (lb.checkpoints || {})[k];
+    return !(ent && isNonModel(ent));
+  });
+  if (rlRanked.length >= 2) {
     h2hSec.style.display = 'flex';
     document.getElementById('h2h-time').textContent = `Updated ${new Date((t.updated_at || 0) * 1000).toLocaleTimeString()}`;
-    const shortName = (k) => k.split('/').pop().replace('.pt', '');
-    let html = '<table class="h2h-table"><thead><tr><th>Row \\ Col (Elo)</th>';
-    for (const b of t.ranked) html += `<th>${shortName(b)}</th>`;
+    const shortName = (k) => {
+      const ent = (lb.checkpoints || {})[k];
+      if (ent && ent.total_games) return `RL ${(ent.total_games / 1000).toFixed(1)}k`;
+      const m = k.match(/_(\d+)g\.pt$/);
+      if (m) return `RL ${(Number(m[1]) / 1000).toFixed(1)}k`;
+      return k.split('/').pop().replace('.pt', '');
+    };
+    let html = '<table class="h2h-table"><thead><tr><th>Row \\ Col (Pure RL Elo)</th>';
+    for (const b of rlRanked) html += `<th>${shortName(b)}</th>`;
     html += '</tr></thead><tbody>';
-    for (const a of t.ranked) {
+    for (const a of rlRanked) {
       const elo = t.elos && t.elos[a] ? ` (${Math.round(t.elos[a])})` : '';
       html += `<tr><td>${a === lb.champion ? '👑 ' : ''}${shortName(a)}${elo}</td>`;
-      for (const b of t.ranked) {
+      for (const b of rlRanked) {
         if (a === b) html += '<td class="cell-self">—</td>';
         else {
           const val = t.matrix[`${a}||${b}`];

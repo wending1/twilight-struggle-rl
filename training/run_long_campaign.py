@@ -17,7 +17,6 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import filecmp
 import json
 import math
 import os
@@ -164,6 +163,8 @@ def main() -> None:
     parser.add_argument("--eval-anchor", type=str, default=HELDOUT_STYLE_BOT, choices=[HELDOUT_STYLE_BOT])
     parser.add_argument("--async-cpu-eval", action="store_true", help="Run Arena Gates in a background CPU process so GPU training never stalls")
     parser.add_argument("--rollout-workers", type=int, default=8, help="Persistent CPU workers for Ping-Pong double-buffered rollouts (0/1 = single-process)")
+    parser.add_argument("--meta-explore-frac", type=float, default=0.25, help="Fraction of rollout games with epsilon-floor exploration on CHOOSE_OP_TYPE & CHOOSE_PLAY_MODE")
+    parser.add_argument("--meta-explore-eps", type=float, default=0.05, help="Uniform mixing epsilon on meta-decisions inside explorer games")
     parser.add_argument("--no-lora", action="store_true", help="Full fine-tuning if using an HF backbone like Qwen/Qwen2.5-0.5B")
     args = parser.parse_args()
 
@@ -289,6 +290,8 @@ def main() -> None:
             rollout_workers=args.rollout_workers,
             gae_gamma=args.gae_gamma,
             gae_lam=args.gae_lam,
+            meta_explore_frac=args.meta_explore_frac,
+            meta_explore_eps=args.meta_explore_eps,
             out_path=champ_path,
             latest_path=latest_path,
             optim_path=optim_path,
@@ -297,20 +300,18 @@ def main() -> None:
 
         st["waves_done"] = wave_num
         _save_state(st, state_file)
+        # If latest diverged (rollback requested since wave start), restart next wave cleanly from Champion!
         init_ckpt = latest_path if (REPO_ROOT / latest_path).exists() else champ_path
 
         print(f"\n=== Post-Wave #{wave_num} Round-Robin Elo Tournament ({st['total_games']:,} total RL games) ===")
         agents = [HELDOUT_STYLE_BOT, *TRAIN_STYLE_BOTS]
-        champ_abs = REPO_ROOT / champ_path
-        ms_dir = CKPT_DIR / "milestones"
-        if ms_dir.exists():
-            for mp in sorted(ms_dir.glob("*.pt")):
-                if champ_abs.exists() and filecmp.cmp(str(champ_abs), str(mp), shallow=False):
-                    continue
-                rel_mp = str(mp.relative_to(REPO_ROOT)).replace("\\", "/")
-                if rel_mp not in agents:
-                    agents.append(rel_mp)
-        if champ_path not in agents:
+        league_dir = CKPT_DIR / "league"
+        if league_dir.exists():
+            for lp in sorted(league_dir.glob("ppo_iter_*.pt")):
+                rel_lp = str(lp.relative_to(REPO_ROOT)).replace("\\", "/")
+                if rel_lp not in agents:
+                    agents.append(rel_lp)
+        if not any(a.startswith("checkpoints/league/") for a in agents) and champ_path not in agents:
             agents.append(champ_path)
         run_tournament(
             agents,

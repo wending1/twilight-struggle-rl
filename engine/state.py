@@ -236,6 +236,8 @@ class GameState:
     history: List[ActionRecord] = field(default_factory=list)
     card_history: List[Dict[str, Any]] = field(default_factory=list)
     event_log: List[str] = field(default_factory=list)
+    # Ephemeral non-cloned AR-start snapshot used strictly post-mortem on DEFCON_SUICIDE endings
+    ar_start_snapshot: Optional["GameState"] = field(default=None, repr=False, compare=False)
 
     @property
     def current_decision(self) -> Optional[PendingDecision]:

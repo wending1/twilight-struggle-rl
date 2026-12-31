@@ -29,7 +29,7 @@ from model.heuristics import (
     heuristic_v3_action_scores,
     style_bot_action_scores,
 )
-from model.inference import CKPT_DIR, REPO_ROOT, CheckpointManager, batched_policy_step, resolve_device
+from model.inference import CKPT_DIR, REPO_ROOT, CheckpointManager, batched_policy_step
 from training.leaderboard import load_leaderboard, prune_loser_checkpoints
 
 app = FastAPI(title="Twilight Struggle RL Sandbox")
@@ -366,7 +366,7 @@ def api_leaderboard() -> Dict[str, Any]:
 
 @app.post("/api/prune_checkpoints")
 def api_prune_checkpoints() -> Dict[str, Any]:
-    pruned = prune_loser_checkpoints(keep_top_k=3, keep_recent=4)
+    pruned = prune_loser_checkpoints(keep_top_k=8)
     return {"pruned": pruned, "leaderboard": load_leaderboard()}
 
 

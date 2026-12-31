@@ -110,16 +110,17 @@ def solve_global_elo(
     pair_stats: Dict[Tuple[str, str], Tuple[float, int]],
     heuristic_anchor: float = HEURISTIC_ANCHOR_ELO,
     random_anchor: float = RANDOM_ANCHOR_ELO,
+    default_mean: float = 1500.0,
     iters: int = 400,
 ) -> Tuple[Dict[str, float], Dict[str, float], Dict[str, int]]:
     """Solve globally consistent Bradley-Terry Elo + analytical ±SE across an arbitrary match graph.
 
     Args:
         pair_stats: mapping `(agent_a, agent_b)` with `agent_a < agent_b` -> `(wins_a, total_games)`.
-                    Uses exact game counts as weights so 300-game Round-Robins and 40-game Arena Gates
-                    combine with mathematically exact inverse-variance weighting!
+                    Uses exact game counts as weights so Round-Robins and Arena Gates combine
+                    with mathematically exact inverse-variance weighting.
     Returns:
-        `(elos, se_map, games_map)` anchored strictly to `heuristic = 1492.0` (else `random = 800.0`).
+        `(elos, se_map, games_map)` anchored to any baseline if present, else mean-centered at `default_mean`.
     """
     agents_set = set()
     for (a, b), (_, g) in pair_stats.items():
@@ -132,7 +133,7 @@ def solve_global_elo(
         return {}, {}, {}
     if n == 1:
         a = agents[0]
-        val = heuristic_anchor if a == "heuristic" else (random_anchor if a == "random" else 1000.0)
+        val = heuristic_anchor if a == "heuristic" else (random_anchor if a == "random" else default_mean)
         return {a: val}, {a: 250.0}, {a: 0}
 
     idx = {a: i for i, a in enumerate(agents)}
@@ -148,7 +149,7 @@ def solve_global_elo(
         games_cnt[ia] += int(g)
         games_cnt[ib] += int(g)
 
-    ratings = np.full(n, heuristic_anchor, dtype=np.float64)
+    ratings = np.full(n, default_mean, dtype=np.float64)
     if "random" in idx:
         ratings[idx["random"]] = random_anchor
     k = float(np.log(10.0) / 400.0)
@@ -161,7 +162,7 @@ def solve_global_elo(
     elif "random" in idx:
         anchor_idx, anchor_val = idx["random"], random_anchor
     else:
-        anchor_idx, anchor_val = None, 1000.0
+        anchor_idx, anchor_val = None, default_mean
 
     for _ in range(iters):
         grad = np.zeros(n, dtype=np.float64)
@@ -185,7 +186,7 @@ def solve_global_elo(
         if anchor_idx is not None:
             ratings += anchor_val - ratings[anchor_idx]
         else:
-            ratings -= ratings.mean() - 1000.0
+            ratings -= ratings.mean() - default_mean
         if float(np.max(np.abs(step))) < 1e-4:
             break
 

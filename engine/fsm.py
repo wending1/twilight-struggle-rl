@@ -351,6 +351,9 @@ class TwilightStruggleEnv:
                 f"{self.state.current_decision}. Legal actions: {legal_ids[:10]}"
             )
 
+        if self.state.decision_stack[-1].decision_type == DecisionType.CHOOSE_AR_CARD:
+            self.state.ar_start_snapshot = self.state.clone()
+
         dec = self.state.decision_stack.pop()
         self.state.step_count += 1
         public = (

@@ -98,24 +98,10 @@ class WorkerShmViews:
 # Pure-Python / NumPy Worker Entrypoint (NO torch / CUDA import!)
 # ---------------------------------------------------------------------------
 def _classify_stop_reason_fast(state: Any) -> str:
-    """Identical to `eval.arena.classify_stop_reason` without importing PyTorch in workers."""
-    wr = state.win_reason
-    if wr.name == "DEFCON_SUICIDE":
-        loser = state.defcon_suicide_player
-        trig = state.history[-1].player if state.history else loser
-        is_forced = loser is not None and trig is not None and trig != loser
-        return "DEFCON_FORCED" if is_forced else "DEFCON_UNFORCED"
-    valid = {
-        "VP_TRACK",
-        "FINAL_SCORING",
-        "DEFCON_FORCED",
-        "DEFCON_UNFORCED",
-        "WARGAMES",
-        "EUROPE_CONTROL",
-        "HELD_SCORING_CARD",
-        "CUBAN_MISSILE_CRISIS",
-    }
-    return wr.name if wr.name in valid else "FINAL_SCORING"
+    """Bounded-minimax DEFCON & stop-reason classifier (shared zero-torch module)."""
+    from eval.defcon_classifier import classify_stop_reason
+
+    return classify_stop_reason(state)
 
 
 def _worker_main(
@@ -503,13 +489,17 @@ class PingPongRolloutPool:
         gae_gamma: Optional[float] = None,
         gae_lam: float = 0.994,
         preserve_order: bool = True,
+        meta_explore_flags: Optional[Sequence[bool]] = None,
+        meta_explore_eps: float = 0.0,
     ) -> Tuple[Dict[str, np.ndarray], Dict[str, Any]]:
         """Collect all `len(all_modes)` games with 2-group ping-pong CPU/GPU overlap."""
         import torch
         import torch.nn.functional as F
 
+        from encoding.action_space import ACT_OP_INFLUENCE, ACT_OP_REALIGN
         from eval.arena import empty_stop_reasons
         from model.inference import batched_policy_step
+        from training.common import sample_rollout_actions
 
         num_games = len(all_modes)
         rcfg_dict = {
@@ -560,6 +550,8 @@ class PingPongRolloutPool:
             "vs_style_wins": {},
             "vs_league_games": 0,
             "vs_league_wins": 0,
+            "op_choices": 0,
+            "realign_picks": 0,
             "reasons": Counter(),
             "stop_reasons": empty_stop_reasons(),
         }
@@ -750,9 +742,23 @@ class PingPongRolloutPool:
                                 self._buf_ex[row_s:row_e] = pex_np[:l_total]
 
                             beh_logits = tempered_logits_fn(out.masked_logits.float(), m_t, rollout_temp)
-                            dist = torch.distributions.Categorical(logits=beh_logits)
-                            act_t = dist.sample()
-                            logp_t = dist.log_prob(act_t)
+                            if meta_explore_eps > 0.0 and meta_explore_flags is not None:
+                                exp_row_t = torch.tensor(
+                                    [bool(meta_explore_flags[gi]) for _, _, gi, _ in l_refs],
+                                    dtype=torch.bool,
+                                    device=device,
+                                )
+                            else:
+                                exp_row_t = None
+                            act_t, logp_t = sample_rollout_actions(
+                                beh_logits,
+                                m_t,
+                                is_explore_row=exp_row_t,
+                                meta_explore_eps=meta_explore_eps,
+                            )
+                            is_op_t = m_t[:, ACT_OP_INFLUENCE : ACT_OP_REALIGN + 1].any(dim=-1)
+                            stats["op_choices"] += int(is_op_t.sum().item())
+                            stats["realign_picks"] += int((is_op_t & (act_t == ACT_OP_REALIGN)).sum().item())
                             if compute_ref_kl:
                                 with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
                                     if hasattr(ref_policy, "value_head"):

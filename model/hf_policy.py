@@ -20,9 +20,14 @@ Architecture:
 from __future__ import annotations
 
 import copy
+import json
+import os
+import tempfile
+import time
 import types
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Tuple
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import torch
@@ -36,7 +41,6 @@ from encoding.vectorizer import (
     BASE_CRITIC_EXTRA_DIM,
     CARD_FEAT_DIM,
     COUNTRY_FEAT_DIM,
-    CRITIC_EXTRA_DIM,
     DECISION_AUX_DIM,
     EFFECTS_DIM,
     GLOBAL_DIM,
@@ -102,36 +106,71 @@ class SlotMLP(nn.Module):
         return out.view(x.shape[0], self.num_tokens, self.d_model)
 
 
+def _sanitize_for_json(obj: Any) -> Any:
+    """Recursively convert dicts/lists/NumPy scalars into pure JSON-safe Python primitives
+    so both `.safetensors` metadata headers and `torch.load(..., weights_only=True)` stay 100% pickle-free.
+    """
+    if obj is None or isinstance(obj, (bool, int, float, str)):
+        return obj
+    if isinstance(obj, np.generic):
+        return obj.item()
+    if isinstance(obj, dict):
+        return {str(k): _sanitize_for_json(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_sanitize_for_json(v) for v in obj]
+    return str(obj)
+
+
 class BoardGraphConv(nn.Module):
     """2-layer normalized graph message passing over the exact 84-country Twilight Struggle map.
 
-    Lets the Transformer directly reason about adjacency expansion chains, coup/realignment
-    neighborhood modifiers, and cross-border spillover (e.g., Iran -> Pakistan -> India -> Thailand).
+    Aggregates both mean and sparse max neighbor channels (`[self || mean_neigh || max_neigh]`
+    across all 224 directed map borders) so sharp single-neighbor coup/control threats and
+    realignment modifiers are never diluted by high-degree averaging.
     """
 
     def __init__(self, feat_dim: int = COUNTRY_FEAT_DIM, hidden_dim: int = 64):
         super().__init__()
         adj = torch.eye(NUM_COUNTRIES, dtype=torch.float32)
+        edge_src: List[int] = []
+        edge_dst: List[int] = []
         for u in range(NUM_COUNTRIES):
             for v in ADJACENCY[u]:
                 adj[u, v] = 1.0
+                edge_src.append(v)
+                edge_dst.append(u)
         deg = adj.sum(dim=1, keepdim=True).clamp_min(1.0)
         a_norm = adj / deg  # Row-normalized mean aggregator
         self.register_buffer("a_norm", a_norm)
+        # Non-persistent static edge tables (224 directed borders, min_deg=1 -> zero checkpoint bloat)
+        self.register_buffer("edge_src", torch.tensor(edge_src, dtype=torch.long), persistent=False)
+        self.register_buffer("edge_dst", torch.tensor(edge_dst, dtype=torch.long), persistent=False)
 
         self.in_proj = nn.Linear(feat_dim, hidden_dim)
-        self.msg1 = nn.Linear(hidden_dim * 2, hidden_dim)
+        self.msg1 = nn.Linear(hidden_dim * 3, hidden_dim)
         self.norm1 = nn.LayerNorm(hidden_dim)
-        self.msg2 = nn.Linear(hidden_dim * 2, feat_dim)
+        self.msg2 = nn.Linear(hidden_dim * 3, feat_dim)
         self.norm2 = nn.LayerNorm(feat_dim)
+
+    def _max_neighbor(self, h: torch.Tensor) -> torch.Tensor:
+        # Sparse 224-edge amax gather-scatter (avoids dense [B, 84, 84, H] tensor)
+        B, _, H = h.shape
+        src_h = h.index_select(1, self.edge_src)
+        idx = self.edge_dst.view(1, -1, 1).expand(B, -1, H)
+        out = torch.full_like(h, float("-inf"))
+        out.scatter_reduce_(1, idx, src_h, reduce="amax", include_self=False)
+        return out
 
     def forward(self, cmat: torch.Tensor) -> torch.Tensor:
         # cmat: [B, 84, F] — torch.matmul broadcasts [84, 84] @ [B, 84, F] cleanly via cuBLAS strided GEMM
         h = F.silu(self.in_proj(cmat))
-        nb1 = torch.matmul(self.a_norm, h)
-        h = self.norm1(h + F.silu(self.msg1(torch.cat([h, nb1], dim=-1))))
-        nb2 = torch.matmul(self.a_norm, h)
-        out = self.norm2(cmat + self.msg2(torch.cat([h, nb2], dim=-1)))
+        a_norm = self.a_norm.to(dtype=h.dtype)
+        nb1_mean = torch.matmul(a_norm, h)
+        nb1_max = self._max_neighbor(h)
+        h = self.norm1(h + F.silu(self.msg1(torch.cat([h, nb1_mean, nb1_max], dim=-1))))
+        nb2_mean = torch.matmul(a_norm, h)
+        nb2_max = self._max_neighbor(h)
+        out = self.norm2(cmat + self.msg2(torch.cat([h, nb2_mean, nb2_max], dim=-1)))
         return out
 
 
@@ -510,12 +549,7 @@ class TwilightStruggleLLMPolicy(nn.Module):
         return cls(backbone=backbone, d_model=hidden_size, adapter_hidden=adapter_hidden, model_meta=meta)
 
     def save_checkpoint(self, path: str, extra_info: Optional[Dict] = None) -> None:
-        """Atomically save checkpoint via temp-file + os.replace (never leaves truncated .pt files!)."""
-        import os
-        import tempfile
-        import time
-        from pathlib import Path
-
+        """Atomically save a compact, pickle-free checkpoint (`.safetensors` or `weights_only=True`-safe `.pt`)."""
         p = Path(path)
         p.parent.mkdir(parents=True, exist_ok=True)
         full_sd = self.state_dict()
@@ -524,21 +558,36 @@ class TwilightStruggleLLMPolicy(nn.Module):
         )
         if is_hf_lora:
             compact_sd = {
-                k: v.detach().cpu()
+                k: v.detach().cpu().contiguous()
                 for k, v in full_sd.items()
                 if (not k.startswith("backbone.")) or ("lora_" in k)
             }
         else:
-            compact_sd = {k: v.detach().cpu() for k, v in full_sd.items()}
-        payload = {
-            "model_meta": self.model_meta,
-            "state_dict": compact_sd,
-            "extra_info": extra_info or {},
-        }
+            compact_sd = {k: v.detach().cpu().contiguous() for k, v in full_sd.items()}
+        clean_meta = _sanitize_for_json(self.model_meta)
+        clean_extra = _sanitize_for_json(extra_info or {})
+
         fd, tmp_name = tempfile.mkstemp(dir=str(p.parent), prefix=f".{p.stem}_", suffix=".tmp")
         os.close(fd)
         try:
-            torch.save(payload, tmp_name)
+            if p.suffix.lower() == ".safetensors":
+                from safetensors.torch import save_file as st_save_file
+
+                st_save_file(
+                    compact_sd,
+                    tmp_name,
+                    metadata={
+                        "model_meta": json.dumps(clean_meta),
+                        "extra_info": json.dumps(clean_extra),
+                    },
+                )
+            else:
+                payload = {
+                    "model_meta": clean_meta,
+                    "state_dict": compact_sd,
+                    "extra_info": clean_extra,
+                }
+                torch.save(payload, tmp_name)
             for attempt in range(12):
                 try:
                     os.replace(tmp_name, str(p))
@@ -638,9 +687,21 @@ class TwilightStruggleLLMPolicy(nn.Module):
     def load_checkpoint(
         cls, path: str, device: torch.device | str = "cuda"
     ) -> Tuple["TwilightStruggleLLMPolicy", Dict]:
-        """Reconstruct model from compact checkpoint (automatically loading HF backbone if needed)."""
-        payload = torch.load(path, map_location="cpu", weights_only=False)
-        meta = payload["model_meta"]
+        """Reconstruct model safely (pickle-free `.safetensors` or `torch.load(..., weights_only=True)`)."""
+        p = Path(path)
+        if p.suffix.lower() == ".safetensors":
+            from safetensors.torch import safe_open
+
+            with safe_open(str(p), framework="pt", device="cpu") as f:
+                hdr = f.metadata() or {}
+                meta = json.loads(hdr.get("model_meta", "{}"))
+                extra_info = json.loads(hdr.get("extra_info", "{}"))
+                sd = {k: f.get_tensor(k) for k in f.keys()}
+        else:
+            payload = torch.load(str(p), map_location="cpu", weights_only=True)
+            meta = payload["model_meta"]
+            extra_info = payload.get("extra_info", {})
+            sd = dict(payload["state_dict"])
         if meta["backbone_type"] == "hf":
             model = cls.from_huggingface(
                 model_name_or_path=meta["model_name"],
@@ -666,8 +727,7 @@ class TwilightStruggleLLMPolicy(nn.Module):
                 num_heads=meta.get("num_heads", 4),
                 adapter_hidden=meta.get("adapter_hidden", 256),
             )
-        sd = dict(payload["state_dict"])
-        # Seamlessly expand `critic_opp_in.0.weight` when adding new training style buckets (e.g. 6 -> 7)
+        # Seamlessly expand `critic_opp_in.0.weight` when adding new training style buckets (e.g. 6 -> 8)
         opp_w_key = "critic_opp_in.0.weight"
         if opp_w_key in sd:
             old_w = sd[opp_w_key]
@@ -678,6 +738,22 @@ class TwilightStruggleLLMPolicy(nn.Module):
                 style_mean = old_w[:, 2 : old_w.shape[1]].mean(dim=1, keepdim=True) if old_w.shape[1] > 2 else old_w.mean(dim=1, keepdim=True)
                 expanded[:, old_w.shape[1] :] = style_mean
                 sd[opp_w_key] = expanded
+        # Zero-init expand `BoardGraphConv` msg1/msg2 weights ([*, 2H] -> [*, 3H]) for exact 0.0 bit-for-bit
+        # backwards compatibility when upgrading pre-max-neighbor checkpoints!
+        named_params = dict(model.named_parameters())
+        for gnn_w_key in ("prefix_adapter.graph_conv.msg1.weight", "prefix_adapter.graph_conv.msg2.weight"):
+            if gnn_w_key in sd and gnn_w_key in named_params:
+                old_w = sd[gnn_w_key]
+                target_w = named_params[gnn_w_key]
+                if (
+                    old_w.ndim == 2
+                    and target_w.ndim == 2
+                    and old_w.shape[0] == target_w.shape[0]
+                    and old_w.shape[1] < target_w.shape[1]
+                ):
+                    expanded = torch.zeros_like(target_w, dtype=old_w.dtype)
+                    expanded[:, : old_w.shape[1]] = old_w
+                    sd[gnn_w_key] = expanded
         missing, unexpected = model.load_state_dict(sd, strict=False)
         if unexpected:
             raise RuntimeError(f"Unexpected keys loading checkpoint {path}: {unexpected[:5]}")
@@ -702,7 +778,7 @@ class TwilightStruggleLLMPolicy(nn.Module):
         model.value_scale = float(meta.get("value_scale", 1.0))
         model.model_meta["value_scale"] = model.value_scale
         model = model.to(device)
-        return model, payload.get("extra_info", {})
+        return model, extra_info
 
     def _encode_backbone_and_policy(
         self,

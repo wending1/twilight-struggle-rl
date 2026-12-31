@@ -17,7 +17,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 if os.name == "nt":
     import msvcrt
@@ -161,9 +161,9 @@ def format_checkpoint_label(key: str, stage: str = "", total_games: Optional[int
         return f"Hall-of-Fame Milestone · {Path(norm).stem}{g_suffix}"
 
     if fname == "rl_110m_champion.pt":
-        return f"98M Full-RL+GNN Champion{g_suffix}"
+        return f"102M Full-RL+GNN Champion{g_suffix}"
     if fname == "sft_110m.pt":
-        return "98M Full-RL+GNN SFT Warm-Start"
+        return "102M Full-RL+GNN SFT Warm-Start"
     if fname == "rl_28m_champion.pt":
         return "35M Full-RL Champion"
     if fname == "sft_28m.pt":
@@ -267,112 +267,51 @@ def _default_state() -> Dict[str, Any]:
     }
 
 
-def behavioral_fingerprint(entry: Dict[str, Any]) -> Optional[List[float]]:
-    """Build a normalized 9D playstyle fingerprint purely from passive eval telemetry (zero hardcoding):
-    [pace (turn), space priority, trap/special-win rate, MilOps intensity, US-vs-USSR skew,
-     Ops efficiency (anti-overcontrol/2-for-1), BG+Thailand/SE-Asia focus, Coup/Realign aggression,
-     AR6/7 walk-in & 3rd-World tempo].
-    """
-    avg_turn = entry.get("avg_turn")
-    if avg_turn is None:
-        return None
-    pace = min(1.0, max(0.0, (float(avg_turn) - 4.0) / 6.0))
-    sp_us = float(entry.get("avg_space_us") or 0.0)
-    sp_su = float(entry.get("avg_space_ussr") or 0.0)
-    space = min(1.0, max(0.0, (sp_us + sp_su) / 14.0))
-    win_r = entry.get("win_reasons") or {}
-    tot_r = sum(int(v) for v in (entry.get("stop_reasons") or entry.get("reasons") or {}).values())
-    special_w_pct = 100.0 * (int(win_r.get("WARGAMES", 0)) + int(win_r.get("CUBAN_MISSILE_CRISIS", 0))) / max(1, tot_r)
-    traps = min(1.0, max(0.0, (float(entry.get("forced_d1_pct") or 0.0) + special_w_pct) / 25.0))
-    mil_us = float(entry.get("avg_milops_loss_us") or 0.0)
-    mil_su = float(entry.get("avg_milops_loss_ussr") or 0.0)
-    milops = min(1.0, max(0.0, (mil_us + mil_su) / 10.0))
-    h_us = entry.get("vs_heldout_us")
-    h_su = entry.get("vs_heldout_ussr")
-    if h_us is None:
-        h_us = entry.get("vs_heur_us")
-    if h_su is None:
-        h_su = entry.get("vs_heur_ussr")
-    skew = 0.5 if (h_us is None or h_su is None) else min(1.0, max(0.0, 0.5 + (float(h_us) - float(h_su)) / 60.0))
-
-    ss = entry.get("style_stats") or {}
-    if ss:
-        ovp = float(ss.get("overprotect_ops_pct", 15.0))
-        dbl = float(ss.get("double_cost_ops_pct", 15.0))
-        ops_eff = min(1.0, max(0.0, 1.0 - (ovp + dbl) / 60.0))
-        bg_p = float(ss.get("bg_ops_pct", 45.0))
-        thai_p = float(ss.get("thailand_ctrl_pct", 50.0))
-        bg_se = min(1.0, max(0.0, 0.5 * (bg_p / 80.0) + 0.5 * (thai_p / 100.0)))
-        coup_p = float(ss.get("coup_pct", 18.0))
-        real_p = float(ss.get("realign_pct", 6.0))
-        op_aggr = min(1.0, max(0.0, (coup_p + 1.5 * real_p) / 55.0))
-        late_f = float(ss.get("late_ar_bg_flips", 1.0))
-        tw_p = float(ss.get("third_world_ops_pct", 25.0))
-        tempo_3w = min(1.0, max(0.0, 0.5 * (late_f / 2.5) + 0.5 * (tw_p / 50.0)))
-    else:
-        ops_eff = bg_se = op_aggr = tempo_3w = 0.5
-    return [pace, space, traps, milops, skew, ops_eff, bg_se, op_aggr, tempo_3w]
-
-
-def select_diverse_winners(
-    candidates: List[tuple],
-    seed_entries: List[Dict[str, Any]],
-    max_extra: int = 3,
-) -> List[str]:
-    """Automatic Farthest-Point Sampling in 5D behavioral playstyle space.
-
-    Args:
-        candidates: list of `(key, entry_dict, elo_float)` for competitive strong checkpoints.
-        seed_entries: entry dicts already selected (e.g. reigning Champion & Milestones).
-        max_extra: maximum number of distinct-style winners to pick.
-    """
-    if max_extra <= 0 or not candidates:
-        return []
-    seed_fps = [fp for e in seed_entries if (fp := behavioral_fingerprint(e)) is not None]
-    pool_items = []
-    for key, ent, elo in candidates:
-        fp = behavioral_fingerprint(ent)
-        if fp is not None:
-            pool_items.append((key, fp, float(elo)))
-    if not pool_items:
-        return []
-
-    def _dist(a: List[float], b: List[float]) -> float:
-        return sum((x - y) ** 2 for x, y in zip(a, b)) ** 0.5
-
-    chosen_keys: List[str] = []
-    chosen_fps: List[List[float]] = list(seed_fps)
-    remaining = list(pool_items)
-    while len(chosen_keys) < max_extra and remaining:
-        if not chosen_fps:
-            # No seed fingerprint yet: pick highest-Elo first
-            best_i = max(range(len(remaining)), key=lambda i: remaining[i][2])
-        else:
-            best_i = max(
-                range(len(remaining)),
-                key=lambda i: (min(_dist(remaining[i][1], sf) for sf in chosen_fps), remaining[i][2]),
-            )
-        k_pick, fp_pick, _ = remaining.pop(best_i)
-        chosen_keys.append(k_pick)
-        chosen_fps.append(fp_pick)
-    return chosen_keys
-
-
 def _active_bt_node_set(data: Dict[str, Any], extra_ids: Optional[set] = None) -> Optional[set]:
-    """Return active Bradley-Terry node IDs (current leaderboard baselines + active RL checkpoints).
+    """Return active Pure-RL Bradley-Terry node IDs (strictly excludes retired/sunsetted baselines
+    such as `heldout_gm`, heuristics, and train styles so Elo is 100% pure RL-vs-RL).
     Returns None when `checkpoints` is empty (preserving standalone unit tests of `record_match_results`).
     """
     ckpts = data.get("checkpoints") or {}
     if not ckpts:
         return None
-    active: set = set(extra_ids or ())
+    active: set = {eid for eid in (extra_ids or ()) if eid not in BASELINES}
     for k, ent in ckpts.items():
-        if ent.get("status") == "PRUNED":
+        if k in BASELINES or ent.get("status") in ("PRUNED", "BASELINE", "HELDOUT", "TRAIN_STYLE"):
             continue
         active.add(k)
-        if ent.get("source_key"):
+        if ent.get("source_key") and str(ent["source_key"]) not in BASELINES:
             active.add(str(ent["source_key"]))
     return active
+
+
+def _prev_rl_elo_map(data: Dict[str, Any]) -> Dict[str, float]:
+    """Collect existing RL checkpoint Elo ratings (keyed by immutable BT ID) for continuity-preserving scale anchoring."""
+    prev: Dict[str, float] = {}
+    for k, ent in (data.get("checkpoints") or {}).items():
+        if k in BASELINES or ent.get("status") in ("PRUNED", "BASELINE", "HELDOUT", "TRAIN_STYLE"):
+            continue
+        if ent.get("elo") is None:
+            continue
+        bt_id = str(ent.get("source_key") or k)
+        if bt_id not in prev or "champion" not in Path(k).name:
+            prev[bt_id] = float(ent["elo"])
+    return prev
+
+
+def _apply_continuity_shift(elos: Dict[str, float], prev_elos: Dict[str, float]) -> Dict[str, float]:
+    """Anchor pure RL-vs-RL Bradley-Terry ratings so surviving checkpoints preserve their exact previous
+    mean Elo (zero jump when sunsetting Held-Out GM, zero drift when old checkpoints are pruned,
+    and monotonic upward progress as stronger challengers beat existing champions)."""
+    if not elos:
+        return elos
+    if any(b in elos for b in ("heldout_gm", "heuristic", "random")):
+        return elos
+    shared = [k for k in elos if k in prev_elos]
+    if not shared:
+        return elos
+    shift = (sum(prev_elos[k] for k in shared) - sum(elos[k] for k in shared)) / len(shared)
+    return {k: round(float(v + shift), 1) for k, v in elos.items()}
 
 
 def _prune_stale_ledger_locked(data: Dict[str, Any]) -> int:
@@ -427,9 +366,11 @@ def _recompute_global_elos_locked(
             cur[1] += float(g)
 
     pair_tuples = {k: (v[0], int(round(v[1]))) for k, v in pair_stats.items()}
+    prev_rl_elos = _prev_rl_elo_map(data)
     elos, se_map, games_map = solve_global_elo(pair_tuples)
     if not elos:
         return {}
+    elos = _apply_continuity_shift(elos, prev_rl_elos)
 
     # Build quick lookup of head-to-head (wr_pct, games) for every directed pair (x, y)
     h2h_wr: Dict[tuple, float] = {}
@@ -473,10 +414,10 @@ def _recompute_global_elos_locked(
             entry["vs_style_map"] = s_map
             entry["vs_styles_wr"] = round(sum(s_map.values()) / len(s_map), 1)
 
-    # Refresh global tournament matrix view across all active (non-pruned) rated nodes so dashboard matrix stays live!
+    # Refresh global tournament matrix strictly across active Pure-RL checkpoints (no baselines/Held-Out GM!)
     active_keys = []
     for k, entry in ckpts.items():
-        if entry.get("status") == "PRUNED":
+        if k in BASELINES or entry.get("status") in ("PRUNED", "TRAIN_STYLE", "BASELINE", "HELDOUT"):
             continue
         bt_key = entry.get("source_key") if (entry.get("source_key") in elos) else k
         if bt_key in elos:
@@ -591,7 +532,7 @@ def get_global_elo_map(path: Path = DEFAULT_STORE_PATH) -> Dict[str, float]:
             cur[0] += w_a
             cur[1] += float(g)
     elos, _, _ = solve_global_elo({k: (v[0], int(round(v[1]))) for k, v in pair_stats.items()})
-    return elos
+    return _apply_continuity_shift(elos, _prev_rl_elo_map(data))
 
 
 def load_leaderboard(path: Path = DEFAULT_STORE_PATH, strict: bool = False) -> Dict[str, Any]:
@@ -636,6 +577,26 @@ def save_leaderboard(data: Dict[str, Any], path: Path = DEFAULT_STORE_PATH) -> N
                 os.unlink(tmp_name)
             except OSError:
                 pass
+
+
+def record_drift_gate_outcome(
+    severe_drift: bool,
+    strike_limit: int = 2,
+    path: Path = DEFAULT_STORE_PATH,
+) -> Tuple[int, bool]:
+    """Track consecutive severe-drift Arena Gates and request Champion rollback on strike `strike_limit`."""
+    with _leaderboard_lock(path):
+        data = load_leaderboard(path, strict=path.exists())
+        strikes = int(data.get("drift_strikes") or 0)
+        strikes = (strikes + 1) if severe_drift else 0
+        triggered = strikes >= max(1, int(strike_limit))
+        if triggered:
+            data["drift_strikes"] = 0
+            data["rollback_requested_at"] = time.time()
+        else:
+            data["drift_strikes"] = strikes
+        save_leaderboard(data, path)
+        return strikes, triggered
 
 
 def update_active_run(
@@ -760,6 +721,13 @@ def register_checkpoint(
     vs_heur_us: Optional[float] = None,
     vs_heur_ussr: Optional[float] = None,
     vs_champ_wr: Optional[float] = None,
+    vs_champ_us: Optional[float] = None,
+    vs_champ_ussr: Optional[float] = None,
+    vs_peer_wr: Optional[float] = None,
+    gm_regression_wr: Optional[float] = None,
+    gm_regression_us: Optional[float] = None,
+    gm_regression_ussr: Optional[float] = None,
+    gm_regression_games: Optional[int] = None,
     defcon1_pct: Optional[float] = None,
     unforced_d1_pct: Optional[float] = None,
     trapped_d1_pct: Optional[float] = None,
@@ -804,8 +772,30 @@ def register_checkpoint(
         )
         now_ts = time.time()
         file_mtime = p.stat().st_mtime if p.exists() else now_ts
-        created_ts = file_mtime if ("champion" in p.name or not prev.get("created_at")) else prev["created_at"]
+        if "champion" in p.name:
+            # async_gate registers champion metadata BEFORE overwriting champ_p on disk so train_ppo's
+            # mtime hot-sync reads fresh Elo; use the source snapshot's timestamp (or now_ts), NOT stale champ_p mtime!
+            src_ts = None
+            if eff_source:
+                src_ent = data["checkpoints"].get(eff_source) or {}
+                src_ts = src_ent.get("created_at")
+                if src_ts is None:
+                    src_p = Path(eff_source) if Path(eff_source).is_absolute() else (base_dir / eff_source)
+                    if src_p.exists():
+                        src_ts = src_p.stat().st_mtime
+            created_ts = float(src_ts) if src_ts is not None else now_ts
+        else:
+            created_ts = file_mtime if not prev.get("created_at") else prev["created_at"]
         is_ms = is_milestone_key(norm_key)
+        eff_gm_wr = gm_regression_wr if gm_regression_wr is not None else (
+            vs_heur_wr if (eff_anchor == HELDOUT_STYLE_BOT and vs_heur_wr is not None) else prev.get("vs_heldout_wr")
+        )
+        eff_gm_us = gm_regression_us if gm_regression_us is not None else (
+            vs_heur_us if (eff_anchor == HELDOUT_STYLE_BOT and vs_heur_us is not None) else prev.get("vs_heldout_us")
+        )
+        eff_gm_ussr = gm_regression_ussr if gm_regression_ussr is not None else (
+            vs_heur_ussr if (eff_anchor == HELDOUT_STYLE_BOT and vs_heur_ussr is not None) else prev.get("vs_heldout_ussr")
+        )
         entry = {
             "key": norm_key,
             "name": format_checkpoint_label(norm_key, stage=stage, total_games=eff_games),
@@ -817,15 +807,19 @@ def register_checkpoint(
             "eval_anchor": eff_anchor,
             "source_key": eff_source,
             "vs_heur_wr": vs_heur_wr if vs_heur_wr is not None else prev.get("vs_heur_wr"),
-            "vs_heldout_wr": (vs_heur_wr if (eff_anchor == HELDOUT_STYLE_BOT and vs_heur_wr is not None) else prev.get("vs_heldout_wr")),
-            "vs_heldout_us": (vs_heur_us if (eff_anchor == HELDOUT_STYLE_BOT and vs_heur_us is not None) else prev.get("vs_heldout_us")),
-            "vs_heldout_ussr": (vs_heur_ussr if (eff_anchor == HELDOUT_STYLE_BOT and vs_heur_ussr is not None) else prev.get("vs_heldout_ussr")),
+            "vs_heldout_wr": eff_gm_wr,
+            "vs_heldout_us": eff_gm_us,
+            "vs_heldout_ussr": eff_gm_ussr,
+            "gm_regression_games": gm_regression_games if gm_regression_games is not None else prev.get("gm_regression_games"),
             "vs_styles_wr": vs_styles_wr if vs_styles_wr is not None else prev.get("vs_styles_wr"),
             "vs_style_map": vs_style_map if vs_style_map is not None else prev.get("vs_style_map"),
             "style_stats": style_stats if style_stats is not None else prev.get("style_stats"),
             "vs_heur_us": vs_heur_us if vs_heur_us is not None else prev.get("vs_heur_us"),
             "vs_heur_ussr": vs_heur_ussr if vs_heur_ussr is not None else prev.get("vs_heur_ussr"),
             "vs_champ_wr": vs_champ_wr if vs_champ_wr is not None else prev.get("vs_champ_wr"),
+            "vs_champ_us": vs_champ_us if vs_champ_us is not None else prev.get("vs_champ_us"),
+            "vs_champ_ussr": vs_champ_ussr if vs_champ_ussr is not None else prev.get("vs_champ_ussr"),
+            "vs_peer_wr": vs_peer_wr if vs_peer_wr is not None else prev.get("vs_peer_wr"),
             "defcon1_pct": defcon1_pct if defcon1_pct is not None else prev.get("defcon1_pct"),
             "unforced_d1_pct": unforced_d1_pct if unforced_d1_pct is not None else prev.get("unforced_d1_pct"),
             "trapped_d1_pct": trapped_d1_pct if trapped_d1_pct is not None else prev.get("trapped_d1_pct"),
@@ -851,6 +845,16 @@ def register_checkpoint(
             "created_at": created_ts,
             "updated_at": now_ts,
         }
+        if eff_gm_wr is not None and (promoted or "champion" in p.name or not data.get("gm_regression")):
+            data["gm_regression"] = {
+                "wr": round(float(eff_gm_wr), 1),
+                "us_wr": round(float(eff_gm_us), 1) if eff_gm_us is not None else None,
+                "ussr_wr": round(float(eff_gm_ussr), 1) if eff_gm_ussr is not None else None,
+                "games": int(gm_regression_games or prev.get("gm_regression_games") or 40),
+                "checkpoint": p.name,
+                "total_games": eff_games,
+                "updated_at": now_ts,
+            }
         data["checkpoints"][norm_key] = entry
         if data.get("match_ledger"):
             _recompute_global_elos_locked(data, base_dir=base_dir)
@@ -858,7 +862,7 @@ def register_checkpoint(
             _sync_global_champion(data, root_dir=base_dir)
         eff_elo = data["checkpoints"][norm_key].get("elo")
 
-        if record_history and (vs_heur_wr is not None or elo is not None):
+        if record_history and (vs_heur_wr is not None or vs_champ_wr is not None or elo is not None):
             lbl = f"{total_games:,}g" if total_games is not None else f"{stage} R{round_num}"
             data["history"].append(
                 {
@@ -870,11 +874,14 @@ def register_checkpoint(
                     "eval_anchor": eff_anchor,
                     "elo": round(eff_elo, 1) if eff_elo is not None else (round(elo, 1) if elo is not None else None),
                     "vs_heur_wr": round(vs_heur_wr, 1) if vs_heur_wr is not None else None,
-                    "vs_heldout_wr": round(vs_heur_wr, 1) if (eff_anchor == HELDOUT_STYLE_BOT and vs_heur_wr is not None) else None,
+                    "vs_heldout_wr": round(float(eff_gm_wr), 1) if eff_gm_wr is not None else None,
                     "vs_styles_wr": round(vs_styles_wr, 1) if vs_styles_wr is not None else None,
                     "vs_heur_us": round(vs_heur_us, 1) if vs_heur_us is not None else None,
                     "vs_heur_ussr": round(vs_heur_ussr, 1) if vs_heur_ussr is not None else None,
                     "vs_champ_wr": round(vs_champ_wr, 1) if vs_champ_wr is not None else None,
+                    "vs_champ_us": round(vs_champ_us, 1) if vs_champ_us is not None else None,
+                    "vs_champ_ussr": round(vs_champ_ussr, 1) if vs_champ_ussr is not None else None,
+                    "vs_peer_wr": round(vs_peer_wr, 1) if vs_peer_wr is not None else None,
                     "defcon1_pct": round(defcon1_pct, 1) if defcon1_pct is not None else None,
                     "unforced_d1_pct": round(unforced_d1_pct, 1) if unforced_d1_pct is not None else None,
                     "forced_d1_pct": round(forced_d1_pct, 1) if forced_d1_pct is not None else None,
@@ -1108,9 +1115,11 @@ def freeze_milestone_checkpoint(
 def cleanup_leaderboard(
     remove_unrated: bool = True,
     remove_pruned_rows: bool = True,
+    remove_baselines: bool = True,
     path: Path = DEFAULT_STORE_PATH,
 ) -> int:
-    """Clean stale/unrated/pruned clutter, refresh informative labels, and lock #1 WINNER to #1 Elo."""
+    """Clean stale/unrated/pruned clutter, sunset retired baseline/Held-Out GM rows from the Elo board,
+    re-solve Pure RL-vs-RL Bradley-Terry Elo, and lock #1 WINNER to #1 Elo."""
     with _leaderboard_lock(path):
         base_dir = path.parent.parent
         data = load_leaderboard(path, strict=path.exists())
@@ -1120,9 +1129,13 @@ def cleanup_leaderboard(
             entry = data["checkpoints"][k]
             is_base = k in BASELINES or entry.get("status") in ("BASELINE", "HELDOUT", "TRAIN_STYLE")
             if is_base:
-                entry["name"] = format_checkpoint_label(k, stage="Baseline")
-                entry["file"] = k
-                entry["status"] = baseline_status(k)
+                if remove_baselines:
+                    del data["checkpoints"][k]
+                    removed += 1
+                else:
+                    entry["name"] = format_checkpoint_label(k, stage="Baseline")
+                    entry["file"] = k
+                    entry["status"] = baseline_status(k)
                 continue
 
             p = Path(k) if Path(k).is_absolute() else (base_dir / k)
@@ -1143,21 +1156,38 @@ def cleanup_leaderboard(
             entry["file"] = p.name
             entry["name"] = format_checkpoint_label(k, stage=entry.get("stage", ""), total_games=entry.get("total_games"))
 
-        _sync_global_champion(data, root_dir=base_dir)
+        _prune_stale_ledger_locked(data)
+        if data.get("match_ledger"):
+            _recompute_global_elos_locked(data, base_dir=base_dir)
+        else:
+            _sync_global_champion(data, root_dir=base_dir)
+        champ_k = data.get("champion")
+        champ_ent = (data.get("checkpoints") or {}).get(champ_k) if champ_k else None
+        if champ_ent and champ_ent.get("vs_heldout_wr") is not None:
+            data["gm_regression"] = {
+                "wr": round(float(champ_ent["vs_heldout_wr"]), 1),
+                "us_wr": round(float(champ_ent["vs_heldout_us"]), 1) if champ_ent.get("vs_heldout_us") is not None else None,
+                "ussr_wr": round(float(champ_ent["vs_heldout_ussr"]), 1) if champ_ent.get("vs_heldout_ussr") is not None else None,
+                "games": int(champ_ent.get("gm_regression_games") or 40),
+                "checkpoint": champ_ent.get("file") or champ_k,
+                "total_games": champ_ent.get("total_games"),
+                "updated_at": float(champ_ent.get("updated_at") or time.time()),
+            }
         save_leaderboard(data, path)
         return removed
 
 
 def prune_loser_checkpoints(
-    keep_top_k: int = 3,
-    keep_recent: int = 4,
-    clear_loser_elo_gap: float = 45.0,
-    max_age_games: int = 28_000,
-    min_vs_heur_wr: float = 35.0,
+    keep_top_k: int = 8,
+    keep_recent: int = 0,
+    simple_top_k_only: bool = True,
     ckpt_root: Optional[Path] = None,
     path: Path = DEFAULT_STORE_PATH,
 ) -> List[str]:
-    """Delete legacy/loser .pt files while keeping Champion, Milestones, anchors, top-k best & most recent n snapshots."""
+    """Keep strictly the Top `keep_top_k` highest-Elo deduplicated neural checkpoints (plus
+    protected `rl_*_champion.pt` & its source snapshot); retire and delete all lower-Elo snapshots.
+    """
+    del keep_recent, simple_top_k_only  # Retained for caller backwards compatibility
     with _leaderboard_lock(path):
         root = ckpt_root or path.parent
         base_dir = root.parent
@@ -1165,130 +1195,55 @@ def prune_loser_checkpoints(
         _sync_global_champion(data, root_dir=base_dir)
         champ_key = data.get("champion")
         champ_entry = data["checkpoints"].get(champ_key, {}) if champ_key else {}
-        champ_elo = champ_entry.get("elo")
-        champ_games = champ_entry.get("total_games")
 
-        if root.exists():
-            for pt in root.rglob("*.pt"):
-                if pt.name.startswith("sft_") or pt.name.endswith("_latest.pt") or "exploiters" in pt.parts:
-                    continue
-                rel = _normalize_key(str(pt), base_dir=base_dir)
-                if rel not in data["checkpoints"]:
-                    # Only auto-register permanent Milestones or legacy temp artifacts — keep unrated league files off the LB until evaluated!
-                    is_ms = is_milestone_key(rel)
-                    is_leg = ("_cand_" in pt.name)
-                    if not (is_ms or is_leg):
-                        continue
-                    data["checkpoints"][rel] = {
-                        "key": rel,
-                        "name": format_checkpoint_label(rel),
-                        "file": pt.name,
-                        "path": rel,
-                        "stage": "Hall-of-Fame Milestone" if is_ms else "legacy",
-                        "round": 0,
-                        "vs_heur_wr": None,
-                        "elo": None,
-                        "is_champion": rel == champ_key,
-                        "promoted": False,
-                        "status": "CHAMPION" if rel == champ_key else ("MILESTONE" if is_ms else "ACTIVE"),
-                        "size_mb": round(pt.stat().st_size / (1024 * 1024), 2),
-                        "created_at": pt.stat().st_mtime,
-                        "updated_at": pt.stat().st_mtime,
-                    }
-
-        healthy = []
-        to_prune = []
-        for k in list(data["checkpoints"].keys()):
-            entry = data["checkpoints"][k]
+        by_bt: Dict[str, Tuple[float, int, str]] = {}
+        champ_src = champ_entry.get("source_key")
+        protected_bt = {k for k in (champ_key, champ_src) if k}
+        for k, entry in list(data["checkpoints"].items()):
             if k in BASELINES or entry.get("status") in ("BASELINE", "HELDOUT", "TRAIN_STYLE"):
                 continue
             p = Path(k) if Path(k).is_absolute() else (base_dir / k)
             if not p.exists():
                 del data["checkpoints"][k]
                 continue
-            if k == champ_key or entry.get("is_champion") or p.name in PROTECTED_NAMES or is_milestone_key(k):
-                continue
-
+            bt_id = str(entry.get("source_key") or k)
             score = _ranking_score(entry)
-            ts = float(entry.get("created_at") or entry.get("updated_at") or p.stat().st_mtime)
-            elo = entry.get("elo")
-            wr = entry.get("vs_heur_wr")
-            eff_min_wr = (
-                (min_vs_heur_wr - 25.0)
-                if entry.get("eval_anchor") == HELDOUT_STYLE_BOT
-                else ((min_vs_heur_wr - 15.0) if entry.get("eval_anchor") == "heuristic_v2" else min_vs_heur_wr)
-            )
+            tg = int(entry.get("total_games") or 0)
+            cur = by_bt.get(bt_id)
+            if cur is None or (score, tg) > (cur[0], cur[1]):
+                by_bt[bt_id] = (score, tg, bt_id)
 
-            is_legacy = ("_cand_" in p.name)
-            t_games = entry.get("total_games")
-            is_too_old = (
-                max_age_games > 0
-                and champ_games is not None
-                and t_games is not None
-                and int(t_games) > 0
-                and int(t_games) < int(champ_games) - int(max_age_games)
-            )
-            is_clear_loser = (
-                (elo is not None and champ_elo is not None and float(elo) < float(champ_elo) - clear_loser_elo_gap)
-                or (wr is not None and float(wr) < eff_min_wr)
-            )
-            if is_legacy or is_too_old or is_clear_loser:
-                to_prune.append((k, p))
-            else:
-                healthy.append((score, ts, k, p))
-
-        # Keep union of: top-k highest-Elo, most recent `keep_recent`, #1 per-style specialist (within 30 Elo),
-        # AND up to 2 behaviorally diverse strong winners (within 30 Elo)!
-        by_score = sorted(healthy, key=lambda x: (x[0], x[1]), reverse=True)
-        by_recent = sorted(healthy, key=lambda x: x[1], reverse=True)
-        keep_keys = {x[2] for x in by_score[:keep_top_k]} | {x[2] for x in by_recent[:keep_recent]}
-        for sb in TRAIN_STYLE_BOTS:
-            best_sb = None
-            for score, ts, k, _ in healthy:
-                ent = data["checkpoints"].get(k) or {}
-                s_wr = (ent.get("vs_style_map") or {}).get(sb)
-                if s_wr is None:
-                    continue
-                if champ_elo is not None and ent.get("elo") is not None and float(ent["elo"]) < float(champ_elo) - 30.0:
-                    continue
-                cand = (float(s_wr), score, ts, k)
-                if best_sb is None or cand > best_sb:
-                    best_sb = cand
-            if best_sb is not None:
-                keep_keys.add(best_sb[3])
-        div_cands = []
-        for score, _, k, _ in healthy:
-            ent = data["checkpoints"].get(k) or {}
-            e_val = ent.get("elo")
-            if champ_elo is not None and e_val is not None and float(e_val) < float(champ_elo) - 30.0:
-                continue
-            div_cands.append((k, ent, float(e_val) if e_val is not None else score))
-        for dk in select_diverse_winners(div_cands, [champ_entry] if champ_entry else [], max_extra=2):
-            keep_keys.add(dk)
-        for _, _, k, p in healthy:
-            if k not in keep_keys:
-                to_prune.append((k, p))
+        top_bt = {
+            bt_id
+            for _, _, bt_id in sorted(by_bt.values(), key=lambda x: (x[0], x[1]), reverse=True)[: max(1, keep_top_k)]
+        }
+        top_bt |= protected_bt
 
         pruned_names: List[str] = []
-        for k, p in to_prune:
-            try:
-                p.unlink()
+        for k in list(data["checkpoints"].keys()):
+            entry = data["checkpoints"][k]
+            if k in BASELINES or entry.get("status") in ("BASELINE", "HELDOUT", "TRAIN_STYLE"):
+                continue
+            p = Path(k) if Path(k).is_absolute() else (base_dir / k)
+            if not p.exists():
                 data["checkpoints"].pop(k, None)
-                pruned_names.append(k)
-            except OSError:
-                pass
+                continue
+            if p.name in PROTECTED_NAMES or k == champ_key:
+                continue
+            bt_id = str(entry.get("source_key") or k)
+            if is_milestone_key(k) or bt_id not in top_bt:
+                try:
+                    p.unlink()
+                    data["checkpoints"].pop(k, None)
+                    pruned_names.append(k)
+                except OSError:
+                    pass
 
         if pruned_names:
             data["prune_log"].append(
-                {
-                    "timestamp": time.time(),
-                    "pruned": pruned_names,
-                    "kept_top_k": keep_top_k,
-                    "kept_recent": keep_recent,
-                }
+                {"timestamp": time.time(), "pruned": pruned_names, "kept_top_k": keep_top_k}
             )
             data["prune_log"] = data["prune_log"][-20:]
-
         if _prune_stale_ledger_locked(data) > 0 or pruned_names:
             _recompute_global_elos_locked(data, base_dir=base_dir)
         _sync_global_champion(data, root_dir=base_dir)

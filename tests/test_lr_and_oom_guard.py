@@ -136,3 +136,138 @@ def test_fast_scatter_preserve_order_false_matches_multiset() -> None:
         assert np.array_equal(np.sort(b_ord["actions"]), np.sort(b_fast["actions"]))
     finally:
         pool.close()
+
+
+def test_max_neighbor_gnn_zero_init_migration_and_safe_serialization(tmp_path) -> None:
+    """Upgrading a pre-max-neighbor `[*, 2H]` GNN checkpoint to `[*, 3H]` must be bit-for-bit identical,
+    and both `weights_only=True` `.pt` and `.safetensors` serialization must round-trip cleanly!
+    """
+    policy = TwilightStruggleLLMPolicy.create_full_rl_transformer(
+        hidden_size=64, num_layers=1, num_heads=2, adapter_hidden=32,
+        use_graph_conv=True, init_card_semantics_from_hf=None,
+    ).float().eval()
+
+    # Build a synthetic legacy `[*, 128]` checkpoint (zeroing the max-neighbor columns) and verify exact 0.0 parity
+    with torch.no_grad():
+        policy.prefix_adapter.graph_conv.msg1.weight[:, 128:].zero_()
+        policy.prefix_adapter.graph_conv.msg2.weight[:, 128:].zero_()
+    legacy_sd = {k: v.detach().cpu().clone() for k, v in policy.state_dict().items()}
+    legacy_sd["prefix_adapter.graph_conv.msg1.weight"] = legacy_sd["prefix_adapter.graph_conv.msg1.weight"][:, :128]
+    legacy_sd["prefix_adapter.graph_conv.msg2.weight"] = legacy_sd["prefix_adapter.graph_conv.msg2.weight"][:, :128]
+    legacy_pt = tmp_path / "legacy_gnn.pt"
+    torch.save({"model_meta": policy.model_meta, "state_dict": legacy_sd, "extra_info": {"tag": "legacy"}}, legacy_pt)
+
+    reloaded_pt, info_pt = TwilightStruggleLLMPolicy.load_checkpoint(str(legacy_pt), device="cpu")
+    assert info_pt["tag"] == "legacy"
+    assert reloaded_pt.prefix_adapter.graph_conv.msg1.weight.shape == (64, 192)
+    assert reloaded_pt.prefix_adapter.graph_conv.msg2.weight.shape == (18, 192)
+
+    st_file = tmp_path / "model.safetensors"
+    reloaded_pt.save_checkpoint(str(st_file), extra_info={"elo": np.float32(1720.5)})
+    reloaded_st, info_st = TwilightStruggleLLMPolicy.load_checkpoint(str(st_file), device="cpu")
+    assert abs(float(info_st["elo"]) - 1720.5) < 1e-3
+
+    torch.manual_seed(7)
+    s = torch.randn(3, 3912)
+    m = torch.ones(3, 224, dtype=torch.bool)
+    h = torch.zeros(3, 16, dtype=torch.long)
+    sd_t = torch.ones(3, 16, dtype=torch.long)
+    with torch.no_grad():
+        o_ref = policy(s, m, h, sd_t)
+        o_pt = reloaded_pt(s, m, h, sd_t)
+        o_st = reloaded_st(s, m, h, sd_t)
+    assert torch.equal(o_ref.masked_logits, o_pt.masked_logits)
+    assert torch.equal(o_ref.value, o_pt.value)
+    assert torch.equal(o_ref.masked_logits, o_st.masked_logits)
+    assert torch.equal(o_ref.value, o_st.value)
+
+
+def test_minimax_defcon_classifier_blunder_vs_true_hand_squeeze() -> None:
+    """Bounded-minimax DEFCON classifier must distinguish voluntary CIA blunders from true hand squeezes."""
+    from encoding.action_space import (
+        ACT_MODE_EVENT,
+        ACT_MODE_OPS_EVENT_FIRST,
+        ACT_OP_COUP,
+        card_action,
+        country_action,
+    )
+    from engine.board import COUNTRY_BY_NAME, Side
+    from engine.cards import CARDS
+    from engine.fsm import TwilightStruggleEnv
+    from engine.state import DecisionType, GamePhase, PendingDecision, WinReason
+    from eval.arena import classify_defcon_suicide
+
+    cia_idx = next(c.idx for c in CARDS if c.name == "CIA Created")
+    duck_idx = next(c.idx for c in CARDS if c.name == "Duck and Cover")
+    comecon_idx = next(c.idx for c in CARDS if c.name == "Comecon")
+
+    def _make_defcon2_env(ussr_hand, space_used=True):
+        env = TwilightStruggleEnv(seed=101)
+        st = env.state
+        st.phase = GamePhase.ACTION_ROUND
+        st.turn = 2
+        st.action_round = 3
+        st.phasing_player = Side.USSR
+        st.ar_subturn_index = 0
+        st.defcon = 2
+        st.china_owner = Side.US  # No face-up China Card escape unless explicitly given
+        st.china_face_up = False
+        st.space_attempts_this_turn[Side.USSR] = 2 if space_used else 0
+        st.hands[Side.USSR] = list(ussr_hand)
+        # Africa battleground (Angola) is legal to coup at DEFCON 2!
+        st.influence[Side.USSR, COUNTRY_BY_NAME["Angola"]] = 2
+        st.influence[Side.US, COUNTRY_BY_NAME["Angola"]] = 0
+        st.decision_stack = [
+            PendingDecision(DecisionType.CHOOSE_AR_CARD, Side.USSR, "USSR AR")
+        ]
+        return env
+
+    # Case A: USSR voluntarily plays CIA Created when Comecon (safe card) was in hand!
+    # US pulls the coup trigger (`trigger_actor != loser`), yet USSR had a safe play -> DEFCON_UNFORCED!
+    env_a = _make_defcon2_env([cia_idx, comecon_idx], space_used=True)
+    env_a.step(card_action(cia_idx))
+    env_a.step(ACT_MODE_OPS_EVENT_FIRST)
+    env_a.step(ACT_OP_COUP)
+    env_a.step(country_action(COUNTRY_BY_NAME["Angola"]))
+    assert env_a.state.game_over and env_a.state.win_reason == WinReason.DEFCON_SUICIDE
+    loser_a, trig_a, forced_a = classify_defcon_suicide(env_a.state)
+    assert loser_a == Side.USSR and trig_a == Side.US
+    assert forced_a is False, "Voluntary CIA blunder with safe card in hand must be DEFCON_UNFORCED!"
+
+    # Case B: True hand squeeze — USSR ONLY holds CIA Created & Space is already used -> DEFCON_FORCED!
+    env_b = _make_defcon2_env([cia_idx], space_used=True)
+    env_b.step(card_action(cia_idx))
+    env_b.step(ACT_MODE_OPS_EVENT_FIRST)
+    env_b.step(ACT_OP_COUP)
+    env_b.step(country_action(COUNTRY_BY_NAME["Angola"]))
+    assert env_b.state.game_over and env_b.state.win_reason == WinReason.DEFCON_SUICIDE
+    _, _, forced_b = classify_defcon_suicide(env_b.state)
+    assert forced_b is True, "True hand squeeze (only CIA, Space used) must be DEFCON_FORCED!"
+
+    # Case C: True self-triggered squeeze — USSR ONLY holds Duck & Cover (Space used) -> `trigger_actor == loser`,
+    # yet NO legal move avoids DEFCON 1 -> must STILL be classified DEFCON_FORCED!
+    env_c = _make_defcon2_env([duck_idx], space_used=True)
+    env_c.step(card_action(duck_idx))
+    env_c.step(ACT_MODE_OPS_EVENT_FIRST)
+    assert env_c.state.game_over and env_c.state.win_reason == WinReason.DEFCON_SUICIDE
+    loser_c, trig_c, forced_c = classify_defcon_suicide(env_c.state)
+    assert loser_c == Side.USSR and trig_c == Side.USSR
+    assert forced_c is True, "Self-triggered forced squeeze (only Duck & Cover, Space used) must be DEFCON_FORCED!"
+
+
+def test_two_strike_severe_drift_rollback(tmp_path) -> None:
+    from training.leaderboard import load_leaderboard, record_drift_gate_outcome
+
+    lbp = tmp_path / "lb.json"
+    s1, trig1 = record_drift_gate_outcome(True, strike_limit=2, path=lbp)
+    assert s1 == 1 and not trig1
+    # A healthy gate clears the strike counter
+    s_ok, trig_ok = record_drift_gate_outcome(False, strike_limit=2, path=lbp)
+    assert s_ok == 0 and not trig_ok
+    # Two consecutive severe-drift gates request rollback & reset strikes
+    s1b, trig1b = record_drift_gate_outcome(True, strike_limit=2, path=lbp)
+    assert s1b == 1 and not trig1b
+    s2, trig2 = record_drift_gate_outcome(True, strike_limit=2, path=lbp)
+    assert s2 == 2 and trig2
+    d = load_leaderboard(lbp)
+    assert d["drift_strikes"] == 0 and d.get("rollback_requested_at", 0) > 0

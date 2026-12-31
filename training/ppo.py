@@ -27,6 +27,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
+from encoding.action_space import ACT_OP_INFLUENCE, ACT_OP_REALIGN
 from encoding.vectorizer import (
     CARD_FEAT_DIM,
     HIST_LEN,
@@ -40,11 +41,10 @@ from engine.board import Side
 from engine.cards import NUM_CARDS
 from engine.fsm import TwilightStruggleEnv
 from engine.state import WinReason
-from eval.arena import LoadedAgent, classify_defcon_suicide, classify_stop_reason, empty_stop_reasons, run_arena
+from eval.arena import LoadedAgent, classify_stop_reason, empty_stop_reasons, run_arena
 from eval.elo import HELDOUT_GM_ANCHOR_ELO, HEURISTIC_ANCHOR_ELO, estimate_anchor_elo
 from eval.replay import play_and_format_match
 from model.heuristics import (
-    ALL_STYLE_BOTS,
     HELDOUT_STYLE_BOT,
     TRAIN_STYLE_BOTS,
     heuristic_action_scores,
@@ -53,17 +53,15 @@ from model.heuristics import (
 )
 from model.hf_policy import TwilightStruggleLLMPolicy
 from model.inference import batched_policy_step, resolve_device
-from training.common import assign_mirror_pair_modes
+from training.common import assign_meta_explore_flags, assign_mirror_pair_modes, sample_rollout_actions
 from training.leaderboard import (
     _normalize_key,
-    freeze_milestone_checkpoint,
     get_global_elo_map,
     load_leaderboard,
     prune_loser_checkpoints,
     record_match_results,
     record_rl_step,
     register_checkpoint,
-    select_diverse_winners,
     update_active_run,
 )
 from training.rewards import (
@@ -80,6 +78,60 @@ def _tempered_masked_logits(logits: torch.Tensor, mask: torch.Tensor, temp: floa
         return logits
     shifted = logits - logits.masked_fill(~mask, -1e9).max(dim=-1, keepdim=True).values
     return torch.where(mask, shifted / max(1e-4, float(temp)), torch.full_like(logits, -1e9))
+
+
+def _eval_metrics_kwargs(ev_h: Dict[str, Any], ev_c: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Extract canonical `register_checkpoint` telemetry kwargs from an arena evaluation dict."""
+    kw: Dict[str, Any] = {
+        "vs_heur_wr": ev_h["a_win_rate"],
+        "vs_heur_us": ev_h["a_win_rate_us"],
+        "vs_heur_ussr": ev_h["a_win_rate_ussr"],
+        "defcon1_pct": ev_h["a_defcon_suicide_pct"],
+        "unforced_d1_pct": ev_h["a_unforced_d1_pct"],
+        "trapped_d1_pct": ev_h["a_trapped_d1_pct"],
+        "forced_d1_pct": ev_h["forced_opp_d1_pct"],
+        "opp_d1_pct": ev_h["opp_d1_pct"],
+        "held_sc_pct": ev_h["a_held_scoring_pct"],
+        "avg_turn": ev_h["avg_turn"],
+        "avg_space_us": ev_h["avg_space_us"],
+        "avg_space_ussr": ev_h["avg_space_ussr"],
+        "avg_milops_loss_us": ev_h["avg_milops_loss_us"],
+        "avg_milops_loss_ussr": ev_h["avg_milops_loss_ussr"],
+        "reasons": ev_h["reasons"],
+        "stop_reasons": ev_h["stop_reasons"],
+        "win_reasons": ev_h["a_win_reasons"],
+        "loss_reasons": ev_h["a_loss_reasons"],
+    }
+    if ev_c is not None:
+        kw["vs_champ_wr"] = ev_c["a_win_rate"]
+    return kw
+
+
+def _normalize_advantages(
+    raw_advs: np.ndarray, is_us: np.ndarray, opp_buckets: Optional[np.ndarray]
+) -> np.ndarray:
+    """Per-(side, opponent_bucket) advantage normalization with 0.5*side_std floor."""
+    advs = raw_advs.copy()
+    for side_mask in (is_us, ~is_us):
+        if side_mask.sum() <= 1:
+            continue
+        side_std = float(advs[side_mask].std())
+        std_floor = max(1e-8, 0.5 * side_std)
+        if opp_buckets is not None:
+            unhandled = side_mask.copy()
+            for b_id in range(OPP_MODE_DIM):
+                cell = side_mask & (opp_buckets == b_id)
+                if cell.sum() >= 64:
+                    c_adv = advs[cell]
+                    advs[cell] = (c_adv - c_adv.mean()) / (max(float(c_adv.std()), std_floor) + 1e-8)
+                    unhandled &= ~cell
+            if unhandled.sum() > 1:
+                u_adv = advs[unhandled]
+                advs[unhandled] = (u_adv - u_adv.mean()) / (max(float(u_adv.std()), std_floor) + 1e-8)
+        else:
+            s_adv = advs[side_mask]
+            advs[side_mask] = (s_adv - s_adv.mean()) / (side_std + 1e-8)
+    return advs
 
 
 def collect_league_rollouts(
@@ -102,6 +154,8 @@ def collect_league_rollouts(
     gae_lam: float = 0.994,
     style_weights: Optional[Dict[str, float]] = None,
     preserve_order: bool = True,
+    meta_explore_frac: float = 0.0,
+    meta_explore_eps: float = 0.05,
 ) -> Tuple[Dict[str, np.ndarray], Dict[str, Any]]:
     """Run batched GPU paired-mirror league rollouts & compute exact 2-player zero-sum GAE."""
     policy.eval()
@@ -156,6 +210,8 @@ def collect_league_rollouts(
         else:
             all_style_keys.append("")
 
+    meta_explore_flags = assign_meta_explore_flags(all_modes, meta_explore_frac)
+    eff_meta_eps = float(meta_explore_eps) if meta_explore_frac > 0.0 else 0.0
     opp_model = league_opp_policy if league_opp_policy is not None else ref_policy
     if rollout_pool is not None:
         return rollout_pool.collect(
@@ -175,6 +231,8 @@ def collect_league_rollouts(
             gae_gamma=gae_gamma,
             gae_lam=gae_lam,
             preserve_order=preserve_order,
+            meta_explore_flags=meta_explore_flags,
+            meta_explore_eps=eff_meta_eps,
         )
 
     all_states, all_masks, all_hids, all_hsides = [], [], [], []
@@ -201,6 +259,8 @@ def collect_league_rollouts(
         "vs_style_wins": {},
         "vs_league_games": 0,
         "vs_league_wins": 0,
+        "op_choices": 0,
+        "realign_picks": 0,
         "reasons": Counter(),
         "stop_reasons": empty_stop_reasons(),
     }
@@ -208,6 +268,7 @@ def collect_league_rollouts(
     opp_model = league_opp_policy if league_opp_policy is not None else ref_policy
     games_started = 0
     while games_started < num_games:
+        batch_base = games_started
         n_batch = min(batch_envs, num_games - games_started)
         envs = [
             TwilightStruggleEnv(us_handicap=2, include_optional=True, seed=seed_offset + (games_started + i) // 2)
@@ -216,6 +277,7 @@ def collect_league_rollouts(
         env_modes = all_modes[games_started : games_started + n_batch]
         env_learner_side = all_sides[games_started : games_started + n_batch]
         env_style_keys = all_style_keys[games_started : games_started + n_batch]
+        env_meta_exp = meta_explore_flags[batch_base : batch_base + n_batch]
         games_started += n_batch
 
         trajs: List[Dict[Side, List[dict]]] = [{Side.US: [], Side.USSR: []} for _ in range(n_batch)]
@@ -272,9 +334,23 @@ def collect_league_rollouts(
                     with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
                         out = policy(s_t, m_t, h_t, sd_t, critic_extra=ex_t)
                     beh_logits = _tempered_masked_logits(out.masked_logits.float(), m_t, rollout_temp)
-                    dist = torch.distributions.Categorical(logits=beh_logits)
-                    act_t = dist.sample()
-                    logp_t = dist.log_prob(act_t)
+                    if eff_meta_eps > 0.0:
+                        exp_row_t = torch.tensor(
+                            [bool(env_meta_exp[x[0]]) for x in learner_batch],
+                            dtype=torch.bool,
+                            device=device,
+                        )
+                    else:
+                        exp_row_t = None
+                    act_t, logp_t = sample_rollout_actions(
+                        beh_logits,
+                        m_t,
+                        is_explore_row=exp_row_t,
+                        meta_explore_eps=eff_meta_eps,
+                    )
+                    is_op_t = m_t[:, ACT_OP_INFLUENCE : ACT_OP_REALIGN + 1].any(dim=-1)
+                    stats["op_choices"] += int(is_op_t.sum().item())
+                    stats["realign_picks"] += int((is_op_t & (act_t == ACT_OP_REALIGN)).sum().item())
                     if compute_ref_kl:
                         # Store full 224-action ref log-probs in fp16 (~44 MB / 100k steps) for EXACT analytical KL!
                         with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
@@ -631,6 +707,8 @@ def train_ppo(
     rollout_workers: int = 8,
     gae_gamma: float = 1.0,
     gae_lam: float = 0.994,
+    meta_explore_frac: float = 0.0,
+    meta_explore_eps: float = 0.05,
     on_progress: Optional[Callable[[int], None]] = None,
 ) -> str:
     device = resolve_device()
@@ -642,9 +720,6 @@ def train_ppo(
     league_dir = Path(out_path).parent / "league"
     league_dir.mkdir(parents=True, exist_ok=True)
     milestones_dir = Path(out_path).parent / "milestones"
-    milestones_dir.mkdir(parents=True, exist_ok=True)
-    exploiters_dir = Path(out_path).parent / "exploiters"
-    exploiters_dir.mkdir(parents=True, exist_ok=True)
     g_accum = max(1, grad_accum)
     eff_mb = minibatch_size * g_accum
     final_lr = lr_end if lr_end is not None else (lr * 0.2)
@@ -658,6 +733,7 @@ def train_ppo(
         if lr_period_iters > 0
         else f"cosine(w={warmup_iters},critic={critic_lr_mult:.1f}x)"
     )
+    meta_exp_tag = f" | meta_exp={meta_explore_frac:.0%}@{meta_explore_eps:.2f}" if meta_explore_frac > 0.0 else ""
     print(
         f"[League PPO] LearnerInit={learner_init} (Champ={champ_init}) | iters={iterations} | games/iter={games_per_iter} "
         f"(batch_envs={batch_envs}, workers={rollout_workers}) | mb={minibatch_size}x{g_accum}={eff_mb} | "
@@ -665,7 +741,7 @@ def train_ppo(
         f"eval_anchor={eval_anchor} | lr={lr:.2e}->{final_lr:.2e}[{lr_sched_tag}] | "
         f"ent={ent_coef:.4f}->{final_ent:.4f}(hinge={ent_target:.2f}) | gae=({gae_gamma:.3f},{gae_lam:.3f}) | "
         f"kl={kl_coef:.4f} | clip=[{1.0-clip_low:.2f},{1.0+clip_high:.2f}] | "
-        f"temp={rollout_temp:.2f} | target_kl={target_kl}"
+        f"temp={rollout_temp:.2f} | target_kl={target_kl}{meta_exp_tag}"
     )
     policy, _ = TwilightStruggleLLMPolicy.load_checkpoint(learner_init, device=device)
     # Enforce true FP32 master weights on Full-RL & Full-FT HF models so AdamW never suffers bf16 ULP stagnation!
@@ -727,7 +803,7 @@ def train_ppo(
         try:
             # Stage optimizer checkpoint strictly on CPU RAM (0 MB temporary GPU VRAM!) and remap by param name
             # so 2-group -> 4-group (2x Critic LR) migration preserves 100% of warm AdamW moments cleanly.
-            opt_payload = torch.load(optim_path, map_location="cpu", weights_only=False)
+            opt_payload = torch.load(optim_path, map_location="cpu", weights_only=True)
             opt_sd = opt_payload["optimizer"]
             saved_names: List[str] = list(opt_payload.get("param_names") or [])
             saved_state = opt_sd.get("state") or {}
@@ -827,28 +903,6 @@ def train_ppo(
         else f"champ@{int(out_entry.get('total_games') or start_games)}g"
     )
 
-    def _get_top_milestone(exclude_source_key: Optional[str] = None) -> Tuple[Optional[str], float, int]:
-        """Return (path, calibrated_elo, total_games) for the strongest permanent milestone on disk."""
-        lb_now = load_leaderboard()
-        g_e = get_global_elo_map()
-        t_e = (lb_now.get("tournament") or {}).get("elos") or {}
-        c_map = lb_now.get("checkpoints") or {}
-        best_ms: Tuple[Optional[str], float, int] = (None, 0.0, 0)
-        for mp in sorted(milestones_dir.glob("*.pt"), key=lambda x: _snap_sort_key(str(x))):
-            rel = _normalize_key(str(mp))
-            ent = c_map.get(rel) or next((v for k, v in c_map.items() if k.endswith("/" + mp.name)), {})
-            ms_bt_key = ent.get("source_key") or rel
-            if exclude_source_key and ms_bt_key == exclude_source_key:
-                continue
-            m_elo = float(g_e.get(ms_bt_key, g_e.get(rel, t_e.get(rel, ent.get("elo") or 0.0))))
-            if m_elo <= 0.0:
-                m_re = re.search(r"_elo(\d+)", mp.name)
-                m_elo = float(m_re.group(1)) if m_re else heur_anchor_elo
-            m_g = int(ent.get("total_games") or _snap_sort_key(mp.name))
-            if m_elo > best_ms[1] or (m_elo == best_ms[1] and m_g > best_ms[2]):
-                best_ms = (rel, m_elo, m_g)
-        return best_ms
-
     eval_cache = {
         eval_anchor: LoadedAgent(eval_anchor, device=device),
         "__champ__": LoadedAgent("__champ__", device=device, model=champ_policy),
@@ -898,118 +952,43 @@ def train_ppo(
         best_us_wr = base_h["a_win_rate_us"]
     best_elo = champ_anchor_elo
     cum_games = start_games
-    top_ms_init = _get_top_milestone()
     champ_mtime = Path(out_path).stat().st_mtime if Path(out_path).exists() else 0.0
     async_eval_proc: Optional[subprocess.Popen] = None
     async_log_path = Path(out_path).parent / "async_gate.log"
 
     def _competitive_league_pool(cur_best_elo: float) -> List[str]:
-        """Keep a STRICTLY STRONG, 9D-stylistically-diverse, deduplicated competitive league:
-        Anchors Elo cutoffs to `ref_elo = max(cur_best_elo, max_on_disk_neural_elo)` so weak
-        older checkpoints (where RL wins >56-65%) are retired immediately!
-          - Reigning Champion (always included)
-          - Competitive Milestones strictly within 20 Elo of `ref_elo`
-          - Up to 2 Behavioral-Diversity Winners (9D Farthest-Point Sampling) strictly within 22 Elo of `ref_elo`
-          - Style-specialists & up to 2 recent elite peers strictly within 18 Elo of `ref_elo`
+        """Simple Top-3 Elo League: keep strictly the 3 highest-Elo deduplicated neural checkpoints
+        on disk (tie-breaking by newest cumulative games). Whenever a newcomer beats an older
+        member on Global BT Elo, it automatically enters the Top 3 and bumps the weakest out.
         """
         lb_now = load_leaderboard()
         g_e = get_global_elo_map()
         c_map = lb_now.get("checkpoints") or {}
-        pool: List[str] = []
-        seen_bt: set = set()
+        by_bt: Dict[str, Tuple[float, int, str]] = {}
 
-        # Anchor strength bar to the TRUE highest neural Elo currently on disk (not just champ if a peer is higher!)
-        ref_elo = float(cur_best_elo)
-        for cand_p in [Path(out_path), *milestones_dir.glob("*.pt"), *league_dir.glob("ppo_iter_*.pt")]:
+        # Scan Champion first so it wins deduplication when sharing `source_key` with a snapshot
+        ms_globs = list(milestones_dir.glob("*.pt")) if milestones_dir.exists() else []
+        for cand_p in [Path(out_path), *league_dir.glob("ppo_iter_*.pt"), *ms_globs]:
             if not cand_p.exists():
                 continue
-            rel_c = _normalize_key(str(cand_p))
-            ent_c = c_map.get(rel_c) or {}
-            bt_c = ent_c.get("source_key") or rel_c
-            e_val = g_e.get(bt_c, g_e.get(rel_c, ent_c.get("elo")))
-            if e_val is not None:
-                ref_elo = max(ref_elo, float(e_val))
-
-        def _add_unique(p_str: str) -> None:
-            rel = _normalize_key(p_str)
-            if not Path(rel).exists():
-                return
+            rel = _normalize_key(str(cand_p))
             ent = c_map.get(rel) or {}
-            bt_id = ent.get("source_key") or rel
-            if bt_id in seen_bt:
-                return
-            seen_bt.add(bt_id)
-            pool.append(rel)
-
-        if Path(out_path).exists():
-            _add_unique(out_path)
-
-        # 1. Competitive permanent Milestones (strictly within 20 Elo of ref_elo & not beaten >56%!)
-        for mp in sorted(milestones_dir.glob("*.pt"), key=lambda x: _snap_sort_key(str(x))):
-            rel = _normalize_key(str(mp))
-            ent = c_map.get(rel) or {}
-            bt_id = ent.get("source_key") or rel
-            m_elo = g_e.get(bt_id, g_e.get(rel, ent.get("elo")))
-            if (
-                m_elo is not None
-                and float(m_elo) >= ref_elo - 20.0
-                and opp_wr_ema.get(rel, 0.50) <= 0.56
-            ):
-                _add_unique(rel)
-
-        # Gather strong candidate snapshots on disk (strictly within 22 Elo of ref_elo & not beaten >56%!)
-        cand_snaps: List[Tuple[str, dict, float]] = []
-        for sp_p in sorted(league_dir.glob("ppo_iter_*.pt"), key=lambda x: _snap_sort_key(str(x))):
-            sp = _normalize_key(str(sp_p))
-            if opp_wr_ema.get(sp, 0.50) > 0.56:
+            bt_id = str(ent.get("source_key") or rel)
+            if bt_id in by_bt:
                 continue
-            ent = c_map.get(sp) or {}
-            bt_id = ent.get("source_key") or sp
-            if bt_id in seen_bt:
-                continue
-            s_elo = g_e.get(bt_id, g_e.get(sp, ent.get("elo")))
-            if s_elo is not None and float(s_elo) >= ref_elo - 22.0:
-                cand_snaps.append((sp, ent, float(s_elo)))
-
-        # 2. Automatic 9D Behavioral-Diversity Winners FIRST: pin up to 2 most play-style-distinct
-        # genuinely STRONG peers (within 22 Elo of ref_elo) via 9D Farthest-Point Sampling!
-        seed_ents = [c_map[p] for p in pool if p in c_map]
-        div_cands = [
-            (sp, ent, s_elo)
-            for sp, ent, s_elo in cand_snaps
-            if (ent.get("source_key") or sp) not in seen_bt and s_elo >= ref_elo - 22.0
-        ]
-        for dk in select_diverse_winners(div_cands, seed_ents, max_extra=2):
-            _add_unique(dk)
-
-        # 3. Style-specialist snapshots strictly within 18 Elo of ref_elo
-        strict_snaps = [(sp, ent, s_elo) for sp, ent, s_elo in cand_snaps if s_elo >= ref_elo - 18.0]
-        for sb in TRAIN_STYLE_BOTS:
-            best_spec = None
-            for sp, ent, s_elo in strict_snaps:
-                s_wr = (ent.get("vs_style_map") or {}).get(sb)
-                if s_wr is None or float(s_wr) < 55.0:
+            e_val = g_e.get(bt_id, g_e.get(rel, ent.get("elo")))
+            if e_val is None:
+                if Path(rel).resolve() == Path(out_path).resolve():
+                    e_val = float(cur_best_elo)
+                else:
                     continue
-                cand = (float(s_wr), s_elo, sp)
-                if best_spec is None or cand > best_spec:
-                    best_spec = cand
-            if best_spec is not None:
-                _add_unique(best_spec[2])
+            t_games = int(ent.get("total_games") or _snap_sort_key(rel))
+            by_bt[bt_id] = (float(e_val), t_games, rel)
 
-        # 4. Up to 2 top-Elo recent snapshots strictly within 18 Elo of ref_elo
-        comp_snaps = [sp for sp, _, s_elo in sorted(strict_snaps, key=lambda x: x[2], reverse=True)]
-        for sp in comp_snaps[:2]:
-            _add_unique(sp)
-
-        # 5. AlphaStar-style Exploiters (auto-sunset once beaten >56%!)
-        for ep in sorted(exploiters_dir.glob("*.pt"), key=lambda x: x.stat().st_mtime)[-2:]:
-            ep_norm = _normalize_key(str(ep))
-            if opp_wr_ema.get(ep_norm, 0.50) <= 0.56:
-                _add_unique(str(ep))
-
+        ranked = sorted(by_bt.values(), key=lambda x: (x[0], x[1]), reverse=True)
+        pool = [rel for _, _, rel in ranked[:3]]
         return pool or [_normalize_key(init_ckpt)]
 
-    opp_wr_ema: Dict[str, float] = {}
     league_paths = _competitive_league_pool(best_elo)
     if base_h is not None:
         print(
@@ -1019,16 +998,13 @@ def train_ppo(
             f"milLost={base_h['avg_milops_loss_us']:.1f}/{base_h['avg_milops_loss_ussr']:.1f}, "
             f"selfD1={base_h['a_defcon_suicide_pct']:.1f}% [unforced={base_h['a_unforced_d1_pct']:.1f}%], "
             f"forcedD1={base_h['forced_opp_d1_pct']:.1f}%, HeldSC={base_h['a_held_scoring_pct']:.1f}%) "
-            f"| Live Elo={champ_anchor_elo:.0f} ({eval_anchor}={heur_anchor_elo:.0f}"
-            f"{f', TopMilestone={Path(top_ms_init[0]).stem}@{top_ms_init[1]:.0f}' if top_ms_init[0] else ''}) "
-            f"| League pool={len(league_paths)} competitive | stops={base_h['stop_reasons']}"
+            f"| Live Elo={champ_anchor_elo:.0f} ({eval_anchor}={heur_anchor_elo:.0f}) "
+            f"| League pool={len(league_paths)} top-3 | stops={base_h['stop_reasons']}"
         )
     else:
         print(
             f"[League PPO Init] Async CPU Eval ON (zero GPU gate stall!) | Calibrated Global BT Elo={champ_anchor_elo:.0f} "
-            f"({eval_anchor}={heur_anchor_elo:.0f}"
-            f"{f', TopMilestone={Path(top_ms_init[0]).stem}@{top_ms_init[1]:.0f}' if top_ms_init[0] else ''}) "
-            f"| League pool={len(league_paths)} competitive"
+            f"({eval_anchor}={heur_anchor_elo:.0f}) | League pool={len(league_paths)} top-3"
         )
     update_active_run(
         "RUNNING", stage_label, 0, iterations,
@@ -1036,43 +1012,20 @@ def train_ppo(
         f"{heuristic_frac:.0%} {rollout_heur}{' | Async CPU Eval' if async_cpu_eval else ''} | Global Elo={champ_anchor_elo:.0f}",
     )
     if start_games == 0 and base_h is not None:
+        m_kw = _eval_metrics_kwargs(base_h)
         register_checkpoint(
-            init_ckpt, stage="SFT Warm-Start", round_num=0,
-            vs_heur_wr=base_h["a_win_rate"], vs_heur_us=base_h["a_win_rate_us"], vs_heur_ussr=base_h["a_win_rate_ussr"],
-            defcon1_pct=base_h["a_defcon_suicide_pct"], unforced_d1_pct=base_h["a_unforced_d1_pct"],
-            trapped_d1_pct=base_h["a_trapped_d1_pct"], forced_d1_pct=base_h["forced_opp_d1_pct"],
-            opp_d1_pct=base_h["opp_d1_pct"], held_sc_pct=base_h["a_held_scoring_pct"],
-            avg_turn=base_h["avg_turn"], avg_space_us=base_h["avg_space_us"], avg_space_ussr=base_h["avg_space_ussr"],
-            avg_milops_loss_us=base_h["avg_milops_loss_us"], avg_milops_loss_ussr=base_h["avg_milops_loss_ussr"],
-            reasons=base_h["reasons"], stop_reasons=base_h["stop_reasons"],
-            win_reasons=base_h["a_win_reasons"], loss_reasons=base_h["a_loss_reasons"],
+            init_ckpt, stage="SFT Warm-Start", round_num=0, **m_kw,
             elo=champ_anchor_elo, total_games=0, eval_anchor=eval_anchor, promoted=False, record_history=True,
         )
         if Path(out_path).exists() and _normalize_key(out_path) != _normalize_key(init_ckpt):
             register_checkpoint(
-                out_path, stage=stage_label, round_num=0,
-                vs_heur_wr=base_h["a_win_rate"], vs_heur_us=base_h["a_win_rate_us"], vs_heur_ussr=base_h["a_win_rate_ussr"],
-                defcon1_pct=base_h["a_defcon_suicide_pct"], unforced_d1_pct=base_h["a_unforced_d1_pct"],
-                trapped_d1_pct=base_h["a_trapped_d1_pct"], forced_d1_pct=base_h["forced_opp_d1_pct"],
-                opp_d1_pct=base_h["opp_d1_pct"], held_sc_pct=base_h["a_held_scoring_pct"],
-                avg_turn=base_h["avg_turn"], avg_space_us=base_h["avg_space_us"], avg_space_ussr=base_h["avg_space_ussr"],
-                avg_milops_loss_us=base_h["avg_milops_loss_us"], avg_milops_loss_ussr=base_h["avg_milops_loss_ussr"],
-                reasons=base_h["reasons"], stop_reasons=base_h["stop_reasons"],
-                win_reasons=base_h["a_win_reasons"], loss_reasons=base_h["a_loss_reasons"],
+                out_path, stage=stage_label, round_num=0, **m_kw,
                 elo=champ_anchor_elo, total_games=0, eval_anchor=eval_anchor,
                 source_key=champ_source_key, promoted=False, record_history=False,
             )
     elif Path(out_path).exists() and base_h is not None:
-        # Populate Space Race, MilOps VP Lost, Forced/Unforced DEFCON-1 & 8-key Stop Reasons on current Champion card!
         register_checkpoint(
-            out_path, stage=stage_label, round_num=0,
-            vs_heur_wr=base_h["a_win_rate"], vs_heur_us=base_h["a_win_rate_us"], vs_heur_ussr=base_h["a_win_rate_ussr"],
-            unforced_d1_pct=base_h["a_unforced_d1_pct"], trapped_d1_pct=base_h["a_trapped_d1_pct"],
-            forced_d1_pct=base_h["forced_opp_d1_pct"], opp_d1_pct=base_h["opp_d1_pct"],
-            avg_space_us=base_h["avg_space_us"], avg_space_ussr=base_h["avg_space_ussr"],
-            avg_milops_loss_us=base_h["avg_milops_loss_us"], avg_milops_loss_ussr=base_h["avg_milops_loss_ussr"],
-            reasons=base_h["reasons"], stop_reasons=base_h["stop_reasons"],
-            win_reasons=base_h["a_win_reasons"], loss_reasons=base_h["a_loss_reasons"],
+            out_path, stage=stage_label, round_num=0, **_eval_metrics_kwargs(base_h),
             eval_anchor=eval_anchor, source_key=champ_source_key, record_history=False,
         )
 
@@ -1097,28 +1050,14 @@ def train_ppo(
     }
 
     def _pick_opp_path() -> Optional[str]:
-        """Prioritized Fictitious Self-Play (PFSP): weight harder peers by (1 - wr)^2
-        and fast auto-sunset any peer beaten >56% live in rollouts!
-        """
+        """Sample uniformly across the Top-3 highest-Elo champions in the league."""
         nonlocal league_paths
         league_paths = [p for p in league_paths if Path(p).exists()] or [init_ckpt]
         if league_frac <= 0.0:
             return None
         if len(league_paths) == 1:
             return str(league_paths[0])
-        cands = [
-            p for p in league_paths
-            if opp_wr_ema.get(p, 0.5) <= 0.56
-        ]
-        if not cands:
-            # All peers beaten >56%: focus strictly on the single toughest peer!
-            cands = [min(league_paths, key=lambda p: opp_wr_ema.get(p, 0.5))]
-        weights = np.array(
-            [max(0.04, 1.0 - opp_wr_ema.get(p, 0.5)) ** 2 for p in cands],
-            dtype=np.float64,
-        )
-        probs = weights / weights.sum()
-        return str(cands[int(rng.choice(len(cands), p=probs))])
+        return str(league_paths[int(rng.integers(0, len(league_paths)))])
 
     def _adaptive_heur_frac(champ_entry: Dict[str, Any]) -> float:
         """Auto-scale heuristic share down once Champion beats all v4 train styles AND heldout_gm comfortably."""
@@ -1137,13 +1076,14 @@ def train_ppo(
         return base_h
 
     cur_heur_frac = _adaptive_heur_frac((load_leaderboard().get("checkpoints") or {}).get(out_norm) or {})
+    last_rollback_ts = float(load_leaderboard().get("rollback_requested_at") or 0.0)
     ema_h_wr: Optional[float] = None
     cached_opp_path: Optional[str] = None
     cached_opp_model: Optional[TwilightStruggleLLMPolicy] = None
     rollout_reward_cfg = RewardConfig(pbrs_gamma=float(gae_gamma))
     try:
         for it in range(1, iterations + 1):
-            # Hot-sync Champion weights & league pool whenever background Async CPU Gate promotes or completes!
+            # Hot-sync Champion weights, league pool & 2-strike severe-drift rollback!
             if async_cpu_eval and Path(out_path).exists():
                 cur_mt = Path(out_path).stat().st_mtime
                 if cur_mt > champ_mtime + 1e-3:
@@ -1161,7 +1101,6 @@ def train_ppo(
                             champ_anchor_elo = best_elo
                         if c_sync.get("source_key"):
                             champ_source_key = str(c_sync["source_key"])
-                        opp_wr_ema.pop(out_norm, None)
                         if async_eval_proc is not None and async_eval_proc.poll() is not None:
                             async_eval_proc = None
                         league_paths = _competitive_league_pool(best_elo)
@@ -1173,7 +1112,7 @@ def train_ppo(
                     except Exception as exc:
                         print(f"  [Async Sync Warn] Deferred champion reload: {exc}")
                 elif async_eval_proc is not None and async_eval_proc.poll() is not None:
-                    # Non-promoting gate finished: refresh league_paths so newly rated strong peers enter immediately!
+                    # Non-promoting gate finished: refresh league_paths & check 2-strike severe-drift rollback!
                     async_eval_proc = None
                     lb_sync = load_leaderboard()
                     c_sync = (lb_sync.get("checkpoints") or {}).get(out_norm) or {}
@@ -1181,6 +1120,34 @@ def train_ppo(
                         best_elo = float(c_sync["elo"])
                         champ_anchor_elo = best_elo
                     league_paths = _competitive_league_pool(best_elo)
+                    rb_ts = float(lb_sync.get("rollback_requested_at") or 0.0)
+                    if rb_ts > last_rollback_ts + 1e-3:
+                        last_rollback_ts = rb_ts
+                        try:
+                            rb_model, _ = TwilightStruggleLLMPolicy.load_checkpoint(out_path, device=device)
+                            if policy.model_meta.get("backbone_type") == "full_rl_qwen" or (
+                                policy.model_meta.get("backbone_type") == "hf"
+                                and not bool(policy.model_meta.get("use_lora", True))
+                            ):
+                                rb_model.float()
+                            policy.load_state_dict(rb_model.state_dict())
+                            del rb_model
+                            if actor_infer_policy is not policy:
+                                actor_infer_policy.sync_rollout_shadow_from(policy)
+                            optimizer.state.clear()
+                            if latest_path:
+                                policy.save_checkpoint(
+                                    latest_path,
+                                    extra_info={"stage": "rl_rollback", "iteration": it, "total_games": cum_games},
+                                )
+                            if optim_path:
+                                _atomic_save_optim(optimizer, Path(optim_path), cum_games, param_names=cur_param_names)
+                            print(
+                                f"  *** [Drift Guard] 2-strike severe drift rollback -> restored Champion ({out_path}, "
+                                f"Elo={best_elo:.0f}) & reset AdamW moments (preserving periodic LR & Top-3 league) ***"
+                            )
+                        except Exception as exc:
+                            print(f"  [Drift Guard Warn] Rollback failed: {exc}")
                     new_hf = _adaptive_heur_frac(c_sync)
                     if abs(new_hf - cur_heur_frac) > 1e-6:
                         print(f"  [Auto-Curriculum] Champion vs heldout={c_sync.get('vs_heldout_wr')}% & styles={c_sync.get('vs_style_map')} -> heur_frac {cur_heur_frac:.0%} -> {new_hf:.0%}")
@@ -1244,6 +1211,8 @@ def train_ppo(
                 gae_lam=gae_lam,
                 style_weights=cur_style_weights,
                 preserve_order=False,
+                meta_explore_frac=meta_explore_frac,
+                meta_explore_eps=meta_explore_eps,
             )
             cum_games += stats["games"]
             t_roll = time.time() - t0
@@ -1251,31 +1220,7 @@ def train_ppo(
                 iter_h_wr = 100.0 * stats["vs_heuristic_wins"] / stats["vs_heuristic_games"]
                 ema_h_wr = iter_h_wr if ema_h_wr is None else (0.7 * ema_h_wr + 0.3 * iter_h_wr)
 
-            # Per-(side, opponent_bucket) advantage normalization with side-std floor:
-            # Centers each opponent cell to remove bimodal return shifts while clamping std >= 0.5*side_std
-            # so extreme 0%-WR / 100%-WR cells never amplify critic noise or single outliers by 5-8x!
-            advs = batch["advs"].copy()
-            is_us = batch["is_us"]
-            opp_buckets = batch.get("opp_buckets")
-            for side_mask in (is_us, ~is_us):
-                if side_mask.sum() <= 1:
-                    continue
-                side_std = float(advs[side_mask].std())
-                std_floor = max(1e-8, 0.5 * side_std)
-                if opp_buckets is not None:
-                    unhandled = side_mask.copy()
-                    for b_id in range(OPP_MODE_DIM):
-                        cell = side_mask & (opp_buckets == b_id)
-                        if cell.sum() >= 64:
-                            c_adv = advs[cell]
-                            advs[cell] = (c_adv - c_adv.mean()) / (max(float(c_adv.std()), std_floor) + 1e-8)
-                            unhandled &= ~cell
-                    if unhandled.sum() > 1:
-                        u_adv = advs[unhandled]
-                        advs[unhandled] = (u_adv - u_adv.mean()) / (max(float(u_adv.std()), std_floor) + 1e-8)
-                else:
-                    s_adv = advs[side_mask]
-                    advs[side_mask] = (s_adv - s_adv.mean()) / (side_std + 1e-8)
+            advs = _normalize_advantages(batch["advs"], batch["is_us"], batch.get("opp_buckets"))
 
             n = len(batch["actions"])
             # Keep large ~2.5 GB observation tensors in CPU RAM & stream microbatches cleanly to GPU
@@ -1532,12 +1477,6 @@ def train_ppo(
                     style_wrs_iter[sb.replace("style_", "")] = int(round(100.0 * sw_f))
                     if sb in style_wr_ema:
                         style_wr_ema[sb] = 0.5 * style_wr_ema[sb] + 0.5 * sw_f
-            if opp_path is not None and lg_wr is not None:
-                wr_f = float(lg_wr) / 100.0
-                prev_ema = opp_wr_ema.get(opp_path)
-                opp_wr_ema[opp_path] = wr_f if prev_ema is None else (0.35 * prev_ema + 0.65 * wr_f)
-                if opp_wr_ema[opp_path] > 0.56 and len(league_paths) > 1:
-                    league_paths = _competitive_league_pool(best_elo)
             h_wr_txt = f"{h_wr:.0f}%" if h_wr is not None else "OFF"
             lg_wr_txt = f"{lg_wr:.0f}%" if lg_wr is not None else "OFF"
             styles_log = f" by_style={style_wrs_iter}" if style_wrs_iter else ""
@@ -1567,12 +1506,13 @@ def train_ppo(
                 if lr_period_iters > 0
                 else f"lr={cur_lr:.1e}"
             )
+            realign_pct = 100.0 * stats.get("realign_picks", 0) / max(1, stats.get("op_choices", 0))
             print(
                 f"[PPO Iter {it:2d}/{iterations}] ({time.time()-t0:.1f}s, roll={t_roll:.1f}s) "
                 f"steps={n:,} {lr_log}{peak_vram_str}{' [KL-stop]' if early_stopped else ''} | "
                 f"opp={opp_label}(pool={len(league_paths)}) roll_h={h_wr_txt}{styles_log} roll_lg={lg_wr_txt} (US {roll_us_wr:.0f}%/SU {roll_ussr_wr:.0f}%) "
                 f"turn={avg_turn:.1f} sp=({avg_space_us:.1f}/{avg_space_ussr:.1f}) "
-                f"milLost=({avg_milops_us:.1f}/{avg_milops_ussr:.1f}) "
+                f"milLost=({avg_milops_us:.1f}/{avg_milops_ussr:.1f}) realign={realign_pct:.1f}% "
                 f"d1={defcon_pct:.0f}% (unforced={unforced_d1_pct:.0f}%, trap={forced_d1_pct:.0f}%) hs={held_pct:.0f}% | "
                 f"stops={roll_stop_reasons} | vf={mean_vf:.3f} pkl={mean_step_kl:.4f} rkl={mean_kl:.4f} ent={mean_ent:.3f} clip={mean_clip:.1f}%"
             )
@@ -1685,32 +1625,6 @@ def train_ppo(
                         "match_id": f"gate_{cum_games}_c_{c_seed}",
                     },
                 ]
-                # Third anchor: strongest frozen Hall-of-Fame Milestone distinct from Champion!
-                ms_path, ms_elo, ms_games = _get_top_milestone(exclude_source_key=champ_source_key)
-                ms_wr_str = ""
-                if ms_path is not None and Path(ms_path).exists():
-                    ms_pairs = max(10, eval_pairs // 2)
-                    m_seed = 93000 + (cum_games % 50000)
-                    ms_model, _ = TwilightStruggleLLMPolicy.load_checkpoint(ms_path, device=device)
-                    ms_model.eval()
-                    eval_cache["__milestone__"] = LoadedAgent("__milestone__", device=device, model=ms_model)
-                    ev_m = run_arena(
-                        cur_key, "__milestone__", pairs=ms_pairs, greedy=False, temperature=1.0,
-                        base_seed=m_seed, loaded_cache=eval_cache, quiet=True,
-                    )
-                    ms_norm = _normalize_key(ms_path)
-                    ms_bt_key = ((load_leaderboard().get("checkpoints") or {}).get(ms_norm) or {}).get("source_key") or ms_norm
-                    anchor_obs.append((ms_elo, ev_m["a_win_rate"], ms_pairs * 2))
-                    gate_matches.append({
-                        "a": snap_norm,
-                        "b": ms_bt_key,
-                        "wins_a": (ev_m["a_win_rate"] / 100.0) * (ms_pairs * 2),
-                        "games": ms_pairs * 2,
-                        "match_id": f"gate_{cum_games}_m_{m_seed}",
-                    })
-                    ms_wr_str = f" | vs_{Path(ms_path).stem}={ev_m['a_win_rate']:.1f}%"
-                    del eval_cache["__milestone__"]
-                    del ms_model
 
                 # Solve Global Joint Bradley-Terry Elo across ALL recorded matches (zero anchor drift!)
                 global_elos = record_match_results(gate_matches)
@@ -1722,34 +1636,19 @@ def train_ppo(
                 live_elo = float(
                     global_elos.get(snap_norm, estimate_anchor_elo(anchor_obs, init_elo=best_elo))
                 )
-                # Require meaningful Global BT gain (+8 Elo) & positive H2H vs Champion so 40-game noise never demotes Champion!
                 us_ok = (ev_h["a_win_rate_us"] >= best_us_wr - 10.0) or (live_elo >= best_elo + 20.0)
                 champ_ok = (ev_c["a_win_rate"] >= 52.5) or (live_elo >= best_elo + 20.0)
-                promoted = (live_elo > best_elo + 8.0) and us_ok and champ_ok
+                promoted = (live_elo > best_elo + 5.0) and us_ok and champ_ok
+                m_kw = _eval_metrics_kwargs(ev_h, ev_c)
                 register_checkpoint(
-                    snap_path, stage=stage_label, round_num=it,
-                    vs_heur_wr=ev_h["a_win_rate"], vs_heur_us=ev_h["a_win_rate_us"], vs_heur_ussr=ev_h["a_win_rate_ussr"],
-                    vs_champ_wr=ev_c["a_win_rate"],
-                    defcon1_pct=ev_h["a_defcon_suicide_pct"],
-                    unforced_d1_pct=ev_h["a_unforced_d1_pct"],
-                    trapped_d1_pct=ev_h["a_trapped_d1_pct"],
-                    forced_d1_pct=ev_h["forced_opp_d1_pct"],
-                    opp_d1_pct=ev_h["opp_d1_pct"],
-                    held_sc_pct=ev_h["a_held_scoring_pct"],
-                    avg_turn=ev_h["avg_turn"],
-                    avg_space_us=ev_h["avg_space_us"],
-                    avg_space_ussr=ev_h["avg_space_ussr"],
-                    avg_milops_loss_us=ev_h["avg_milops_loss_us"],
-                    avg_milops_loss_ussr=ev_h["avg_milops_loss_ussr"],
-                    reasons=ev_h["reasons"], stop_reasons=ev_h["stop_reasons"],
-                    win_reasons=ev_h["a_win_reasons"], loss_reasons=ev_h["a_loss_reasons"],
+                    snap_path, stage=stage_label, round_num=it, **m_kw,
                     elo=live_elo, total_games=cum_games, eval_anchor=eval_anchor, promoted=promoted, record_history=True,
                 )
                 update_active_run(
                     "RUNNING", stage_label, it, iterations,
                     f"Games {cum_games:,} | Live Elo={live_elo:.0f} ({anchor_tag}={heur_anchor_elo:.0f}) | "
                     f"vs_{anchor_tag}={ev_h['a_win_rate']:.1f}% (US {ev_h['a_win_rate_us']:.0f}%/USSR {ev_h['a_win_rate_ussr']:.0f}%) | "
-                    f"vs_champ={ev_c['a_win_rate']:.0f}%{ms_wr_str} | "
+                    f"vs_champ={ev_c['a_win_rate']:.0f}% | "
                     f"turn={ev_h['avg_turn']:.1f} milLost={ev_h['avg_milops_loss_us']:.1f}/{ev_h['avg_milops_loss_ussr']:.1f}",
                 )
                 print(
@@ -1759,7 +1658,7 @@ def train_ppo(
                     f"milLost={ev_h['avg_milops_loss_us']:.1f}/{ev_h['avg_milops_loss_ussr']:.1f}, "
                     f"selfD1={ev_h['a_defcon_suicide_pct']:.0f}% [unforced={ev_h['a_unforced_d1_pct']:.0f}%], "
                     f"oppD1={ev_h['opp_d1_pct']:.0f}% [forcedTrap={ev_h['forced_opp_d1_pct']:.0f}%], hs={ev_h['a_held_scoring_pct']:.0f}%) | "
-                    f"vs_champ={ev_c['a_win_rate']:.1f}%{ms_wr_str} | stops={ev_h['stop_reasons']}"
+                    f"vs_champ={ev_c['a_win_rate']:.1f}% | stops={ev_h['stop_reasons']}"
                 )
                 if promoted:
                     best_heur_wr = max(best_heur_wr, ev_h["a_win_rate"])
@@ -1786,22 +1685,7 @@ def train_ppo(
                         },
                     )
                     register_checkpoint(
-                        out_path, stage=stage_label, round_num=it,
-                        vs_heur_wr=ev_h["a_win_rate"], vs_heur_us=ev_h["a_win_rate_us"], vs_heur_ussr=ev_h["a_win_rate_ussr"],
-                        vs_champ_wr=ev_c["a_win_rate"],
-                        defcon1_pct=ev_h["a_defcon_suicide_pct"],
-                        unforced_d1_pct=ev_h["a_unforced_d1_pct"],
-                        trapped_d1_pct=ev_h["a_trapped_d1_pct"],
-                        forced_d1_pct=ev_h["forced_opp_d1_pct"],
-                        opp_d1_pct=ev_h["opp_d1_pct"],
-                        held_sc_pct=ev_h["a_held_scoring_pct"],
-                        avg_turn=ev_h["avg_turn"],
-                        avg_space_us=ev_h["avg_space_us"],
-                        avg_space_ussr=ev_h["avg_space_ussr"],
-                        avg_milops_loss_us=ev_h["avg_milops_loss_us"],
-                        avg_milops_loss_ussr=ev_h["avg_milops_loss_ussr"],
-                        reasons=ev_h["reasons"], stop_reasons=ev_h["stop_reasons"],
-                        win_reasons=ev_h["a_win_reasons"], loss_reasons=ev_h["a_loss_reasons"],
+                        out_path, stage=stage_label, round_num=it, **m_kw,
                         elo=live_elo, total_games=cum_games, eval_anchor=eval_anchor, source_key=snap_norm, promoted=True, record_history=False,
                     )
                     champ_policy.load_state_dict(policy.state_dict())
@@ -1809,21 +1693,6 @@ def train_ppo(
                     champ_source_key = snap_norm
                     champ_anchor_elo = live_elo
                     print(f"  *** NEW CHAMPION PROMOTED -> {out_path} (Live Elo={live_elo:.0f}, vs_champ={ev_c['a_win_rate']:.1f}%) ***")
-
-                    # Auto-freeze a new permanent Hall-of-Fame milestone on major Elo breakthroughs!
-                    top_ms_path, top_ms_elo, top_ms_games = _get_top_milestone()
-                    should_freeze = (
-                        (top_ms_path is None and cum_games >= milestone_min_games)
-                        or (
-                            top_ms_path is not None
-                            and live_elo >= top_ms_elo + milestone_elo_step
-                            and cum_games >= top_ms_games + milestone_min_games
-                        )
-                    )
-                    if should_freeze:
-                        ms_name = f"milestone_{cum_games // 1000}k_elo{int(round(live_elo))}.pt"
-                        new_ms = freeze_milestone_checkpoint(out_path, ms_name, elo=live_elo, total_games=cum_games)
-                        print(f"  *** HALL-OF-FAME MILESTONE FROZEN -> {new_ms} (Elo {live_elo:.0f}) ***")
 
                 # Auto-record BOTH US and USSR inspection traces against eval_anchor using ALREADY-LOADED eval_cache!
                 if promoted or it == iterations:
@@ -1846,7 +1715,7 @@ def train_ppo(
                         eval_cache.pop(trace_lbl, None)
 
                 del eval_cache[cur_key]
-                prune_loser_checkpoints(keep_top_k=6, keep_recent=10)
+                prune_loser_checkpoints(keep_top_k=3)
                 league_paths = _competitive_league_pool(best_elo)
                 if device.type == "cuda":
                     torch.cuda.empty_cache()
@@ -1895,6 +1764,8 @@ def main() -> None:
     parser.add_argument("--eval-pairs", type=int, default=15)
     parser.add_argument("--async-cpu-eval", action="store_true", help="Run Arena Gates in a background CPU process so GPU never stalls")
     parser.add_argument("--rollout-workers", type=int, default=8, help="Persistent CPU workers for Ping-Pong double-buffered rollouts (0/1 = single-process)")
+    parser.add_argument("--meta-explore-frac", type=float, default=0.0, help="Fraction of rollout games with epsilon-floor exploration on CHOOSE_OP_TYPE & CHOOSE_PLAY_MODE")
+    parser.add_argument("--meta-explore-eps", type=float, default=0.05, help="Uniform mixing epsilon on meta-decisions inside explorer games")
     parser.add_argument("--out", type=str, default="checkpoints/rl_champion.pt")
     args = parser.parse_args()
     train_ppo(
@@ -1925,6 +1796,8 @@ def main() -> None:
         eval_pairs=args.eval_pairs,
         async_cpu_eval=args.async_cpu_eval,
         rollout_workers=args.rollout_workers,
+        meta_explore_frac=args.meta_explore_frac,
+        meta_explore_eps=args.meta_explore_eps,
         out_path=args.out,
     )
 

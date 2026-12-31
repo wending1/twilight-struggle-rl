@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-from typing import List, Optional, Tuple
+from typing import List, Optional, Sequence, Tuple
 
 import torch
 import torch.nn.functional as F
 
+from encoding.action_space import ACT_OP_REALIGN, META_ACTION_OFFSET
 from engine.board import Side
 from engine.cards import NUM_CARDS
 from model.hf_policy import PolicyOutput, TwilightStruggleLLMPolicy
@@ -111,3 +112,81 @@ def assign_mirror_pair_modes(
             modes.append(mode)
             sides.append(None if mode == "self" else side)
     return modes, sides
+
+
+def assign_meta_explore_flags(
+    all_modes: Sequence[str],
+    meta_explore_frac: float,
+) -> List[bool]:
+    """Select an evenly spaced subset of mirror pairs `(2p, 2p+1)` for meta-decision exploration.
+
+    Prioritizes pure self-play pairs (`mode == "self"`) so league/heuristic games stay 100% pure
+    on-policy and US/USSR mirror balance is strictly preserved.
+    """
+    n = len(all_modes)
+    flags = [False] * n
+    frac = max(0.0, min(1.0, float(meta_explore_frac)))
+    if n == 0 or frac <= 0.0:
+        return flags
+
+    n_pairs = (n + 1) // 2
+    target_pairs = int(round(n_pairs * frac))
+    if target_pairs <= 0:
+        return flags
+
+    self_pairs = [p for p in range(n_pairs) if all_modes[2 * p] == "self"]
+    other_pairs = [p for p in range(n_pairs) if all_modes[2 * p] != "self"]
+
+    def _pick_evenly(cands: List[int], k: int) -> List[int]:
+        if k <= 0 or not cands:
+            return []
+        if k >= len(cands):
+            return list(cands)
+        m = len(cands)
+        return [cands[(i * m) // k] for i in range(k)]
+
+    chosen = _pick_evenly(self_pairs, min(target_pairs, len(self_pairs)))
+    if len(chosen) < target_pairs:
+        chosen.extend(_pick_evenly(other_pairs, target_pairs - len(chosen)))
+    for p in chosen:
+        flags[2 * p] = True
+        if 2 * p + 1 < n:
+            flags[2 * p + 1] = True
+    return flags
+
+
+def sample_rollout_actions(
+    beh_logits: torch.Tensor,
+    legal_mask: torch.Tensor,
+    is_explore_row: Optional[torch.Tensor] = None,
+    meta_explore_eps: float = 0.0,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Sample rollout actions with optional ε-uniform floor strictly on `CHOOSE_PLAY_MODE` & `CHOOSE_OP_TYPE`.
+
+    Only rows with `is_explore_row == True` AND at least one legal action in `194..201`
+    (`ACT_MODE_*` / `ACT_OP_*`, strictly excluding cards, countries, YES/NO, and CONFIRM_DONE)
+    receive `(1 - eps) * pi + eps * U_legal`. Always returns the unmixed `pol_dist.log_prob(act)`
+    so resurrected extinct actions (e.g. Realignment or Wargames Event with `pi ~ 1e-5`) receive
+    full-strength `r = 1.0` epoch-0 PPO gradient instead of being crushed by `pi / mu ~ 1e-3`.
+    """
+    pol_dist = torch.distributions.Categorical(logits=beh_logits)
+    eps = max(0.0, min(0.5, float(meta_explore_eps)))
+    if eps > 0.0 and is_explore_row is not None and bool(is_explore_row.any()):
+        is_meta = legal_mask[:, META_ACTION_OFFSET : ACT_OP_REALIGN + 1].any(dim=-1)
+        legal_cnt = legal_mask.sum(dim=-1)
+        apply_mask = is_explore_row & is_meta & (legal_cnt >= 2)
+        if bool(apply_mask.any()):
+            probs = pol_dist.probs
+            legal_f = legal_mask.to(dtype=probs.dtype)
+            unif = legal_f / legal_f.sum(dim=-1, keepdim=True).clamp_min(1.0)
+            mixed_probs = torch.where(
+                apply_mask.unsqueeze(-1),
+                (1.0 - eps) * probs + eps * unif,
+                probs,
+            )
+            act_t = torch.distributions.Categorical(probs=mixed_probs).sample()
+            logp_t = pol_dist.log_prob(act_t)
+            return act_t, logp_t
+    act_t = pol_dist.sample()
+    logp_t = pol_dist.log_prob(act_t)
+    return act_t, logp_t

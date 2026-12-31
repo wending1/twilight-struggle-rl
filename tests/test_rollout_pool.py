@@ -133,3 +133,94 @@ def test_ping_pong_rollout_pool_exact_equivalence() -> None:
     finally:
         pool.close()
 
+
+def test_meta_explore_targets_only_meta_decisions_and_preserves_unmixed_logp() -> None:
+    from encoding.action_space import (
+        ACT_CHOICE_NO,
+        ACT_CHOICE_YES,
+        ACT_OP_COUP,
+        ACT_OP_INFLUENCE,
+        ACT_OP_REALIGN,
+        NUM_ACTIONS,
+        country_action,
+    )
+    from training.common import assign_meta_explore_flags, assign_mirror_pair_modes, sample_rollout_actions
+
+    # 1. Exact 25% pair selection, strictly prioritizing self-play pairs over league pairs
+    modes, _ = assign_mirror_pair_modes(64, heuristic_frac=0.0, opp_frac=0.125, opp_label="league")
+    flags = assign_meta_explore_flags(modes, meta_explore_frac=0.25)
+    assert sum(flags) == 16  # 25% of 64 = 16 games (8 mirror pairs)
+    for p in range(0, 64, 2):
+        assert flags[p] == flags[p + 1], "Mirror pair must share meta-explore flag!"
+        if flags[p]:
+            assert modes[p] == "self", "Should select self-play pairs before touching league games!"
+
+    # 2. Extinct ACT_OP_REALIGN (logit=-12, pi~6e-6) revives strictly on explorer meta rows,
+    #    never on non-explorer rows, never on country/YES-NO rows, and returns exact unmixed log pi_old!
+    torch.manual_seed(123)
+    B = 2000
+    mask = torch.zeros(B, NUM_ACTIONS, dtype=torch.bool)
+    logits = torch.full((B, NUM_ACTIONS), -1e9, dtype=torch.float32)
+    # First 1000 rows: CHOOSE_OP_TYPE (500 explorer, 500 pure on-policy)
+    mask[:1000, [ACT_OP_INFLUENCE, ACT_OP_COUP, ACT_OP_REALIGN]] = True
+    logits[:1000, ACT_OP_INFLUENCE] = 6.0
+    logits[:1000, ACT_OP_COUP] = 0.0
+    logits[:1000, ACT_OP_REALIGN] = -6.0  # diff=-12 -> pi ~ 6.1e-6
+    # Next 500 rows: country placement (explorer=True -> MUST NOT mix!)
+    mask[1000:1500, [country_action(0), country_action(1), country_action(2)]] = True
+    logits[1000:1500, country_action(0)] = 6.0
+    logits[1000:1500, country_action(1)] = -6.0
+    logits[1000:1500, country_action(2)] = -6.0
+    # Final 500 rows: YES/NO choice (explorer=True -> MUST NOT mix!)
+    mask[1500:, [ACT_CHOICE_YES, ACT_CHOICE_NO]] = True
+    logits[1500:, ACT_CHOICE_YES] = 6.0
+    logits[1500:, ACT_CHOICE_NO] = -6.0
+
+    is_exp = torch.zeros(B, dtype=torch.bool)
+    is_exp[:500] = True
+    is_exp[1000:] = True
+
+    act_t, lp_t = sample_rollout_actions(logits, mask, is_explore_row=is_exp, meta_explore_eps=0.15)
+    # Explorer CHOOSE_OP_TYPE: expected ~500 * (0.15 / 3) = 25 realign picks!
+    realign_exp = int((act_t[:500] == ACT_OP_REALIGN).sum().item())
+    realign_pure = int((act_t[500:1000] == ACT_OP_REALIGN).sum().item())
+    country_extinct = int((act_t[1000:1500] != country_action(0)).sum().item())
+    yesno_extinct = int((act_t[1500:] != ACT_CHOICE_YES).sum().item())
+    assert 10 <= realign_exp <= 50, f"Expected ~25 resurrected Realign samples, got {realign_exp}"
+    assert realign_pure == 0, f"Non-explorer row must remain pure on-policy, got {realign_pure}"
+    assert country_extinct == 0, f"Country placement must NEVER receive meta-explore noise, got {country_extinct}"
+    assert yesno_extinct == 0, f"YES/NO decision must NEVER receive meta-explore noise, got {yesno_extinct}"
+
+    # Verify returned logp is exact UNMIXED log pi_old(a|s) (finite, ~ -12.0 on resurrected realign picks!)
+    expected_lp = torch.distributions.Categorical(logits=logits).log_prob(act_t)
+    assert torch.allclose(lp_t, expected_lp, atol=1e-5)
+    realign_lps = lp_t[:500][act_t[:500] == ACT_OP_REALIGN]
+    assert torch.all(realign_lps < -10.0) and torch.all(torch.isfinite(realign_lps))
+
+    # 3. End-to-end smoke check on PingPongRolloutPool with meta_explore_frac=0.25, eps=0.05
+    pol = _TinyDeterministicPolicy().eval()
+    pool = PingPongRolloutPool(num_workers=2, max_envs_per_worker=8)
+    try:
+        b_exp, st_exp = collect_league_rollouts(
+            policy=pol,
+            ref_policy=pol,
+            league_opp_policy=pol,
+            device=torch.device("cpu"),
+            num_games=8,
+            batch_envs=8,
+            pbrs_anneal=0.0,
+            rollout_temp=1.0,
+            seed_offset=666000,
+            heuristic_frac=0.0,
+            league_frac=0.0,
+            compute_ref_kl=False,
+            rollout_pool=pool,
+            meta_explore_frac=0.25,
+            meta_explore_eps=0.05,
+        )
+        assert st_exp["games"] == 8
+        assert st_exp["op_choices"] > 0
+        assert np.all(np.isfinite(b_exp["old_logp"]))
+    finally:
+        pool.close()
+
