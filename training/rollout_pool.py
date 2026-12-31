@@ -713,16 +713,16 @@ class PingPongRolloutPool:
                         row_e = row_s + n_tr
                         if n_tr > 0:
                             self._ensure_rollout_buf(row_e, compute_ref_kl)
-                        assert (
-                            self._buf_s is not None
-                            and self._buf_m is not None
-                            and self._buf_h is not None
-                            and self._buf_sd is not None
-                            and self._buf_ex is not None
-                            and self._buf_a is not None
-                            and self._buf_lp is not None
-                            and self._buf_exp is not None
-                        )
+                            assert (
+                                self._buf_s is not None
+                                and self._buf_m is not None
+                                and self._buf_h is not None
+                                and self._buf_sd is not None
+                                and self._buf_ex is not None
+                                and self._buf_a is not None
+                                and self._buf_lp is not None
+                                and self._buf_exp is not None
+                            )
 
                         if use_cuda:
                             self._ensure_pinned(l_total, use_cuda=True)

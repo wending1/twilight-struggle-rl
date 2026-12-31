@@ -56,23 +56,29 @@ def compute_tournament_elo(
     games_per_pair: int,
     heuristic_anchor: float = HEURISTIC_ANCHOR_ELO,
     random_anchor: float = RANDOM_ANCHOR_ELO,
+    default_mean: float = 1500.0,
     iters: int = 500,
 ) -> Dict[str, float]:
     """Fit regularized Bradley-Terry Elo across a full Round-Robin win-rate matrix.
 
     Uses Laplace smoothing (`+0.5 / (n+1)`) so 0%/100% sweeps remain finite and stable,
-    and anchors cleanly to `heuristic = 1492.0` (if present, else `random = 800.0`, else mean 1000).
+    and anchors cleanly to `heldout_gm = 1500.0` / `heuristic = 1492.0` / `random = 800.0`
+    (else pure-RL mean `default_mean = 1500.0`).
     """
     n = len(agents)
     if n == 0:
         return {}
     if n == 1:
         a = agents[0]
-        val = heuristic_anchor if a == "heuristic" else (random_anchor if a == "random" else 1000.0)
+        val = (
+            HELDOUT_GM_ANCHOR_ELO
+            if a == "heldout_gm"
+            else (heuristic_anchor if a == "heuristic" else (random_anchor if a == "random" else default_mean))
+        )
         return {a: val}
 
     idx = {a: i for i, a in enumerate(agents)}
-    ratings = np.full(n, 1000.0, dtype=np.float64)
+    ratings = np.full(n, default_mean, dtype=np.float64)
     score_mat = np.full((n, n), np.nan, dtype=np.float64)
     g = max(1, int(games_per_pair))
 
@@ -93,7 +99,7 @@ def compute_tournament_elo(
         # Mild L2 prior toward mean prevents unbounded spread across disconnected tiers
         grad -= 1e-4 * (ratings - ratings.mean()) * k
         ratings += 25.0 * grad
-        ratings -= ratings.mean() - 1000.0
+        ratings -= ratings.mean() - default_mean
 
     # Anchor stably to Held-Out GM (1500.0) if present, else Legacy Heuristic (1492.0), else Random (800.0)
     if "heldout_gm" in idx:

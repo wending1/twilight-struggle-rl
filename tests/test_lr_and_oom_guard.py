@@ -286,3 +286,42 @@ def test_two_strike_severe_drift_rollback(tmp_path) -> None:
     assert s2 == 2 and trig2
     d = load_leaderboard(lbp)
     assert d["drift_strikes"] == 0 and d.get("rollback_requested_at", 0) > 0
+
+
+def test_pure_rl_elo_mean_and_branchless_mixed_sampler() -> None:
+    from eval.elo import compute_tournament_elo
+    from training.common import (
+        STEP_KIND_CLEAN_OPP_UNTRAINED,
+        STEP_KIND_CLEAN_TRAIN,
+        STEP_KIND_EXPLORE_EPS,
+        STEP_KIND_EXPLORE_TEMP,
+        sample_mixed_policy_actions,
+    )
+
+    # Unanchored pure-RL tournament must center around 1500.0 (matching solve_global_elo)
+    elos = compute_tournament_elo(
+        ["ckpt_a", "ckpt_b"],
+        {("ckpt_a", "ckpt_b"): 60.0, ("ckpt_b", "ckpt_a"): 40.0},
+        games_per_pair=40,
+    )
+    assert abs(0.5 * (elos["ckpt_a"] + elos["ckpt_b"]) - 1500.0) < 1.0
+    assert elos["ckpt_a"] > elos["ckpt_b"]
+
+    # Branchless mixed sampler must always pick legal actions & return exact base T=1.0 log_prob
+    torch.manual_seed(42)
+    mask = torch.zeros(12, 8, dtype=torch.bool)
+    mask[:, :4] = True
+    raw = torch.tensor([[10.0, 0.0, -5.0, -5.0, 0.0, 0.0, 0.0, 0.0]]).repeat(12, 1)
+    masked = raw.masked_fill(~mask, -1e9)
+    kinds = torch.tensor(
+        [STEP_KIND_CLEAN_TRAIN] * 3
+        + [STEP_KIND_EXPLORE_EPS] * 3
+        + [STEP_KIND_EXPLORE_TEMP] * 3
+        + [STEP_KIND_CLEAN_OPP_UNTRAINED] * 3,
+        dtype=torch.int8,
+    )
+    acts, lps = sample_mixed_policy_actions(masked, mask, step_kind=kinds, rollout_temp=1.0, explore_eps=1.0, explore_temp=1.25)
+    assert bool(mask.gather(1, acts.unsqueeze(1)).all().item())
+    ref_lps = torch.distributions.Categorical(logits=masked).log_prob(acts)
+    assert torch.allclose(lps, ref_lps, atol=1e-6)
+

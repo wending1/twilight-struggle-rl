@@ -93,27 +93,30 @@ def sample_mixed_policy_actions(
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Sample actions for clean (`T=rollout_temp`), Option-A (`eps`), and Option-B (`T=explore_temp`) slots.
 
-    Always returns `old_logp = log pi_old(a | rollout_temp)` so PPO ratios start at exact 1.0,
+    Branchless on GPU (zero `.any().item()` CUDA syncs per rollout step) and always returns
+    `old_logp = log pi_old(a | rollout_temp)` so PPO ratios start at exact 1.0,
     while `step_kl` (`pkl`) is measured strictly on clean on-policy steps.
     """
     base_logits = tempered_masked_logits(masked_logits, mask, rollout_temp)
     base_dist = torch.distributions.Categorical(logits=base_logits)
-    act_t = base_dist.sample()
 
-    if step_kind is not None:
-        if explore_temp != rollout_temp:
-            t_mask = step_kind == STEP_KIND_EXPLORE_TEMP
-            if bool(t_mask.any().item()):
-                t_logits = tempered_masked_logits(masked_logits[t_mask], mask[t_mask], explore_temp)
-                act_t[t_mask] = torch.distributions.Categorical(logits=t_logits).sample()
-        if explore_eps > 0.0:
-            e_mask = step_kind == STEP_KIND_EXPLORE_EPS
-            if bool(e_mask.any().item()):
-                e_idx = torch.nonzero(e_mask, as_tuple=False).squeeze(-1)
-                probe = torch.rand(e_idx.numel(), device=masked_logits.device) < float(explore_eps)
-                if bool(probe.any().item()):
-                    p_idx = e_idx[probe]
-                    act_t[p_idx] = torch.distributions.Categorical(probs=mask[p_idx].float()).sample()
+    if step_kind is not None and explore_temp != rollout_temp:
+        shifted = masked_logits - masked_logits.masked_fill(~mask, -1e9).max(dim=-1, keepdim=True).values
+        t_vec = torch.where(
+            step_kind == STEP_KIND_EXPLORE_TEMP,
+            masked_logits.new_full((), max(1e-4, float(explore_temp))),
+            masked_logits.new_full((), max(1e-4, float(rollout_temp))),
+        ).unsqueeze(-1)
+        samp_logits = torch.where(mask, shifted / t_vec, torch.full_like(masked_logits, -1e9))
+        act_t = torch.distributions.Categorical(logits=samp_logits).sample()
+    else:
+        act_t = base_dist.sample()
+
+    if step_kind is not None and explore_eps > 0.0:
+        e_mask = step_kind == STEP_KIND_EXPLORE_EPS
+        probe = e_mask & (torch.rand(step_kind.shape, device=masked_logits.device) < float(explore_eps))
+        unif_act = torch.distributions.Categorical(probs=mask.float()).sample()
+        act_t = torch.where(probe, unif_act, act_t)
 
     logp_t = base_dist.log_prob(act_t)
     return act_t, logp_t

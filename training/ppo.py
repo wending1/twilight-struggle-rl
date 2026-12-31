@@ -869,6 +869,10 @@ def train_ppo(
                         ):
                             exp_buf = torch.zeros(p_cur.shape, dtype=buf.dtype, device="cpu")
                             exp_buf[:, : buf.shape[1]] = buf
+                            if buf_k in ("exp_avg_sq", "max_exp_avg_sq") and buf.shape[1] > 0:
+                                # Seed newly expanded columns' second moment from existing per-row mean
+                                # so warm AdamW `step` never triggers an un-warmed ~3.16x initial jump!
+                                exp_buf[:, buf.shape[1] :] = buf.mean(dim=1, keepdim=True)
                             buf = exp_buf
                         elif tuple(buf.shape) != tuple(p_cur.shape):
                             shape_ok = False
@@ -1443,7 +1447,7 @@ def train_ppo(
                     b_loss = (b_elem * unseen_cards).sum() / unseen_cards.sum().clamp_min(1.0)
                     # Schulman k3 KL only equals D_KL(pi_old || pi_theta) when a ~ pi_old -> measure strictly on ~exp_t!
                     kl_f = (~exp_t).float()
-                    mb_clean_n = int(kl_f.sum().item())
+                    mb_clean_n = int((~exp_all[idx]).sum().item())
                     skl_elem = (ratio - 1.0) - log_ratio
                     skl_clean_sum = (skl_elem * kl_f).sum()
 

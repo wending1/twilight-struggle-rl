@@ -28,6 +28,7 @@ from pathlib import Path
 from eval.tournament import run_tournament
 from model.heuristics import HELDOUT_STYLE_BOT, TRAIN_STYLE_BOTS
 from model.inference import CKPT_DIR, REPO_ROOT
+from training.leaderboard import load_leaderboard
 from training.ppo import train_ppo
 from training.sft import train_sft
 
@@ -322,7 +323,11 @@ def main() -> None:
                 rel_lp = str(lp.relative_to(REPO_ROOT)).replace("\\", "/")
                 if rel_lp not in agents:
                     agents.append(rel_lp)
-        if champ_path not in agents and (REPO_ROOT / champ_path).exists():
+        champ_src = ((load_leaderboard().get("checkpoints") or {}).get(champ_path) or {}).get("source_key")
+        champ_already_listed = (champ_path in agents) or (
+            bool(champ_src) and str(champ_src).replace("\\", "/") in agents
+        )
+        if not champ_already_listed and (REPO_ROOT / champ_path).exists():
             agents.append(champ_path)
         if len(agents) >= 2:
             run_tournament(
