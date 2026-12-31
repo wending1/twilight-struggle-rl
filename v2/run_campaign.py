@@ -24,6 +24,8 @@ def main() -> None:
     p.add_argument("--lr-period-iters", type=int, default=90)
     p.add_argument("--ent-coef", type=float, default=0.0030)
     p.add_argument("--ent-target", type=float, default=0.50)
+    p.add_argument("--vf-coef", type=float, default=0.25)
+    p.add_argument("--vf-clip", type=float, default=0.20)
     p.add_argument("--target-kl", type=float, default=0.06)
     p.add_argument("--league-frac", type=float, default=0.05)
     p.add_argument("--explore-eps-frac", type=float, default=0.05)
@@ -32,6 +34,7 @@ def main() -> None:
     p.add_argument("--explore-temp", type=float, default=1.25)
     p.add_argument("--eval-every", type=int, default=4)
     p.add_argument("--eval-pairs", type=int, default=20)
+    p.add_argument("--v1-anchor-elo", type=float, default=1868.0)
     p.add_argument("--v1-bench-every-gates", type=int, default=2)
     p.add_argument("--max-iters", type=int, default=0)
     p.add_argument("--no-grad-ckpt", action="store_true")
@@ -53,6 +56,8 @@ def main() -> None:
         lr_period_iters=args.lr_period_iters,
         ent_coef=args.ent_coef,
         ent_target=args.ent_target,
+        vf_coef=args.vf_coef,
+        vf_clip=args.vf_clip,
         target_kl=args.target_kl,
         league_frac=args.league_frac,
         explore_eps_frac=args.explore_eps_frac,
@@ -61,6 +66,7 @@ def main() -> None:
         explore_temp=args.explore_temp,
         eval_every=args.eval_every,
         eval_pairs=args.eval_pairs,
+        v1_anchor_elo=args.v1_anchor_elo,
         v1_bench_every_gates=args.v1_bench_every_gates,
         grad_checkpointing=not args.no_grad_ckpt,
         max_iters=args.max_iters,

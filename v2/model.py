@@ -131,11 +131,11 @@ class RotaryEmbedding(nn.Module):
         self.register_buffer("sin_cached", emb.sin(), persistent=False)
 
     def get_cos_sin(
-        self, positions: torch.Tensor, dtype: torch.dtype
+        self, positions: torch.Tensor, dtype: torch.dtype, max_pos: Optional[int] = None
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        max_pos = int(positions.max().item()) + 1 if positions.numel() > 0 else 1
-        if max_pos > self.cos_cached.shape[0] or self.cos_cached.device != positions.device:
-            new_len = max(max_pos, self.cos_cached.shape[0] * 2 if max_pos > self.cos_cached.shape[0] else self.cos_cached.shape[0])
+        req_pos = int(max_pos) if max_pos is not None else (int(positions.max().item()) + 1 if positions.numel() > 0 else 1)
+        if req_pos > self.cos_cached.shape[0] or self.cos_cached.device != positions.device:
+            new_len = max(req_pos, self.cos_cached.shape[0] * 2 if req_pos > self.cos_cached.shape[0] else self.cos_cached.shape[0])
             self._build_cache(new_len, device=positions.device)
         cos = self.cos_cached[positions].to(dtype=dtype)
         sin = self.sin_cached[positions].to(dtype=dtype)
@@ -446,11 +446,11 @@ class SpatialBoardHandEncoder(nn.Module):
         prio = torch.where(in_resolving, torch.full_like(prio, 2), prio)
         prio = torch.where(in_hand_or_hl, torch.full_like(prio, 3), prio)
 
+        # Branchless priority-4 assignment for active dec.card_idx (zero .any() CUDA sync!)
         has_act = (active_cidx >= 0) & (active_cidx < NUM_CARDS)
-        if has_act.any():
-            b_idx = torch.arange(N, device=device)[has_act]
-            c_idx = active_cidx[has_act]
-            prio[b_idx, c_idx] = 4
+        safe_act = active_cidx.clamp(0, NUM_CARDS - 1)
+        act_mask = (torch.arange(NUM_CARDS, device=device).unsqueeze(0) == safe_act.unsqueeze(1)) & has_act.unsqueeze(1)
+        prio = torch.where(act_mask, torch.full_like(prio, 4), prio)
 
         # Combine priority with inverse card_idx so topk is deterministic & ascending within each priority tier
         card_tie = torch.arange(NUM_CARDS, 0, -1, dtype=torch.int32, device=device).unsqueeze(0)
@@ -463,8 +463,8 @@ class SpatialBoardHandEncoder(nn.Module):
 
     def forward(
         self, state_vec: torch.Tensor
-    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Encode `[N, 3856]` -> `(x_dec [N, d_model], c_emb [N, 84, S], k_emb [N, 110, S], cmat [N, 84, 20], kmat [N, 110, 16])`."""
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Encode `[N, 3856]` -> `(x_dec, c_emb, k_emb, cmat, kmat, live_ids, live_valid)`."""
         N = state_vec.shape[0]
         S = self.spatial_dim
 
@@ -580,7 +580,172 @@ class SpatialBoardHandEncoder(nn.Module):
         c_max = c_emb.max(dim=1).values
 
         x_dec = self.to_temporal(torch.cat([g0, g1, r_mean, e_mean, l_mean, l_max, c_mean, c_max], dim=-1))
-        return x_dec, c_emb, k_emb, cmat, kmat
+        return x_dec, c_emb, k_emb, cmat, kmat, live_ids, live_valid
+
+
+class PostCountryGraphormerLayer(nn.Module):
+    """History-conditioned Country Graphormer layer:
+      1. Cross-Attention from all 84 countries to `[h_strat (K) || live_cards (16)]`
+      2. True-Topology Off-Diagonal PNA/GIN + 84x84 Structural-Bias Graphormer Self-Attention
+      3. SwiGLU FFN
+    """
+
+    def __init__(self, dim: int, num_heads: int, ffn_dim: int):
+        super().__init__()
+        assert dim % num_heads == 0
+        self.dim = dim
+        self.num_heads = num_heads
+        self.head_dim = dim // num_heads
+
+        # 1. Cross-Attention: 84 countries attend to history strategy tokens + live hand cards
+        self.x_q_norm = RMSNorm(dim)
+        self.x_kv_norm = RMSNorm(dim)
+        self.x_q = nn.Linear(dim, dim, bias=False)
+        self.x_kv = nn.Linear(dim, dim * 2, bias=False)
+        self.x_qn = RMSNorm(self.head_dim)
+        self.x_kn = RMSNorm(self.head_dim)
+        self.x_o = nn.Linear(dim, dim, bias=False)
+
+        # 2. Local Off-Diag PNA/GIN + Global 84x84 Structural Graphormer + SwiGLU
+        self.graphormer = CountryGraphormerLayer(dim, num_heads, ffn_dim)
+
+    def forward(
+        self,
+        c_h: torch.Tensor,            # [N, 84, D]
+        ctx_kv: torch.Tensor,         # [N, K+16, D]
+        ctx_mask: torch.Tensor,       # [N, 1, 1, K+16] bool
+        a_norm_off: torch.Tensor,
+        a_sum: torch.Tensor,
+        edge_src: torch.Tensor,
+        edge_dst: torch.Tensor,
+        bias_bucket: torch.Tensor,
+    ) -> torch.Tensor:
+        N, C, D = c_h.shape
+        M = ctx_kv.shape[1]
+        qn = self.x_q_norm(c_h)
+        kvn = self.x_kv_norm(ctx_kv)
+        q = self.x_qn(self.x_q(qn).view(N, C, self.num_heads, self.head_dim)).transpose(1, 2)
+        k, v = self.x_kv(kvn).chunk(2, dim=-1)
+        k = self.x_kn(k.view(N, M, self.num_heads, self.head_dim)).transpose(1, 2)
+        v = v.view(N, M, self.num_heads, self.head_dim).transpose(1, 2)
+        xo = F.scaled_dot_product_attention(q, k, v, attn_mask=ctx_mask).transpose(1, 2).contiguous().view(N, C, D)
+        c_h = c_h + self.x_o(xo)
+        return self.graphormer(c_h, a_norm_off, a_sum, edge_src, edge_dst, bias_bucket)
+
+
+class PostTemporalSpatialRefiner(nn.Module):
+    """Breaks the single-vector `x_dec` bottleneck by feeding `h_dec [N, d_model]` back into
+    multiplicative FiLM + history-conditioned Country Graphormer + Hand<->Board Cross-Attention!
+    """
+
+    def __init__(
+        self,
+        d_model: int,
+        spatial_dim: int,
+        spatial_heads: int,
+        post_gnn_layers: int,
+        post_xattn_layers: int,
+        spatial_ffn_dim: int,
+        num_strat_tokens: int = 4,
+    ):
+        super().__init__()
+        self.d_model = d_model
+        self.spatial_dim = spatial_dim
+        self.num_strat_tokens = num_strat_tokens
+        self.gradient_checkpointing: bool = False
+
+        # Multiplicative FiLM gates (zero-init so initial 1+gamma == 1.0 cleanly) + strategy query tokens
+        self.film_norm = RMSNorm(d_model)
+        self.c_film = nn.Linear(d_model, spatial_dim * 2)
+        self.k_film = nn.Linear(d_model, spatial_dim * 2)
+        self.strat_proj = nn.Linear(d_model, num_strat_tokens * spatial_dim)
+        self.strat_pos = nn.Parameter(torch.randn(1, num_strat_tokens, spatial_dim) * 0.02)
+
+        self.post_gnn_layers = nn.ModuleList(
+            [PostCountryGraphormerLayer(spatial_dim, spatial_heads, spatial_ffn_dim) for _ in range(post_gnn_layers)]
+        )
+        self.post_c_norm = RMSNorm(spatial_dim)
+
+        self.post_xattn_layers = nn.ModuleList(
+            [ContextCrossSelfLayer(spatial_dim, spatial_heads, spatial_ffn_dim) for _ in range(post_xattn_layers)]
+        )
+        self.post_ctx_norm = RMSNorm(spatial_dim)
+
+        self.strat_to_dmodel = nn.Sequential(
+            nn.Linear(num_strat_tokens * spatial_dim, d_model),
+            nn.SiLU(),
+            nn.Linear(d_model, d_model),
+        )
+        self.final_h_norm = RMSNorm(d_model)
+
+    def forward(
+        self,
+        h_dec: torch.Tensor,          # [N, d_model]
+        c_emb: torch.Tensor,          # [N, 84, S]
+        k_emb: torch.Tensor,          # [N, 110, S]
+        live_ids: torch.Tensor,       # [N, 16] long
+        live_valid: torch.Tensor,     # [N, 16] bool
+        a_norm_off: torch.Tensor,
+        a_sum: torch.Tensor,
+        edge_src: torch.Tensor,
+        edge_dst: torch.Tensor,
+        bias_bucket: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        N = h_dec.shape[0]
+        S = self.spatial_dim
+        K = self.num_strat_tokens
+
+        hn = self.film_norm(h_dec)
+        c_gamma, c_beta = self.c_film(hn).chunk(2, dim=-1)
+        k_gamma, k_beta = self.k_film(hn).chunk(2, dim=-1)
+
+        c_ref = c_emb.to(dtype=hn.dtype) * (1.0 + c_gamma.unsqueeze(1)) + c_beta.unsqueeze(1)
+        k_ref = k_emb.to(dtype=hn.dtype) * (1.0 + k_gamma.unsqueeze(1)) + k_beta.unsqueeze(1)
+
+        h_strat = self.strat_proj(hn).view(N, K, S) + self.strat_pos.to(dtype=hn.dtype)
+        live_idx_exp = live_ids.unsqueeze(-1).expand(-1, -1, S)
+        live_k = torch.gather(k_ref, 1, live_idx_exp) * live_valid.unsqueeze(-1).to(dtype=k_ref.dtype)
+        ctx = torch.cat([h_strat, live_k], dim=1)  # [N, K+16, S]
+
+        strat_valid = torch.ones((N, K), dtype=torch.bool, device=h_dec.device)
+        ctx_valid = torch.cat([strat_valid, live_valid], dim=1)
+        ctx_mask = ctx_valid[:, None, None, :]  # [N, 1, 1, K+16]
+
+        # 1. History-conditioned Country Graphormer (countries attend to history strategy + live hand cards!)
+        for layer in self.post_gnn_layers:
+            if self.gradient_checkpointing and self.training:
+                c_ref = grad_checkpoint(
+                    layer,
+                    c_ref,
+                    ctx,
+                    ctx_mask,
+                    a_norm_off,
+                    a_sum,
+                    edge_src,
+                    edge_dst,
+                    bias_bucket,
+                    use_reentrant=False,
+                )
+            else:
+                c_ref = layer(c_ref, ctx, ctx_mask, a_norm_off, a_sum, edge_src, edge_dst, bias_bucket)
+        c_ref = self.post_c_norm(c_ref)
+
+        # 2. History-conditioned Hand<->Board Cross-Attention over the history-refined 84 countries!
+        for layer in self.post_xattn_layers:
+            if self.gradient_checkpointing and self.training:
+                ctx = grad_checkpoint(layer, ctx, c_ref, ctx_mask, use_reentrant=False)
+            else:
+                ctx = layer(ctx, c_ref, ctx_mask)
+        ctx = self.post_ctx_norm(ctx)
+
+        strat_out = ctx[:, :K, :]
+        live_out = ctx[:, K:, :]
+        lv_f = live_valid.unsqueeze(-1).to(dtype=live_out.dtype)
+        k_delta = torch.zeros_like(k_ref).scatter_add(1, live_idx_exp, live_out * lv_f)
+        k_ref = k_ref + k_delta
+
+        h_final = self.final_h_norm(h_dec + self.strat_to_dmodel(strat_out.reshape(N, K * S)))
+        return h_final, c_ref, k_ref
 
 
 @dataclass
@@ -707,18 +872,21 @@ class CausalTimeSeriesBlock(nn.Module):
 @dataclass
 class V2ModelConfig:
     d_model: int = 1024
-    num_layers: int = 12
+    num_layers: int = 9
     num_heads: int = 16
     ffn_dim: int = 3072
     spatial_dim: int = 512
     spatial_heads: int = 8
     spatial_gnn_layers: int = 4
     spatial_xattn_layers: int = 2
-    spatial_ffn_dim: int = 1408
-    ptr_dim: int = 256
+    spatial_ffn_dim: int = 1664
+    post_gnn_layers: int = 2
+    post_xattn_layers: int = 2
+    num_strat_tokens: int = 4
+    ptr_dim: int = 512
     max_seq_len: int = 4096
     value_scale: float = 2.0
-    arch_version: str = "v2_hybrid_causal_graphormer"
+    arch_version: str = "v2.1_hybrid_causal_graphormer_film"
 
 
 @dataclass
@@ -766,17 +934,30 @@ class TwilightStruggleV2Policy(nn.Module):
         )
         self.temporal_out_norm = RMSNorm(cfg.d_model)
 
-        # 4. Output Heads: Base Policy + Country Entity Pointer + 6-Channel Joint Card Pointer
+        # 3b. Post-Temporal History-Conditioned Spatial + Hand Refiner (breaks single-vector x_dec bottleneck!)
+        self.post_refiner = PostTemporalSpatialRefiner(
+            d_model=cfg.d_model,
+            spatial_dim=cfg.spatial_dim,
+            spatial_heads=cfg.spatial_heads,
+            post_gnn_layers=cfg.post_gnn_layers,
+            post_xattn_layers=cfg.post_xattn_layers,
+            spatial_ffn_dim=cfg.spatial_ffn_dim,
+            num_strat_tokens=cfg.num_strat_tokens,
+        )
+
+        # 4. Output Heads: Base Policy + Bilinear/FiLM Country Pointer + 6-Mode Bilinear/FiLM Card Pointer
         self.policy_head = nn.Linear(cfg.d_model, NUM_ACTIONS_V2)
 
-        self.country_ptr_ctx = nn.Linear(cfg.d_model, cfg.ptr_dim)
+        self.country_ptr_q = nn.Linear(cfg.d_model, cfg.ptr_dim)
         self.country_ptr_feat = nn.Sequential(
             nn.LayerNorm(cfg.spatial_dim + COUNTRY_FEAT_DIM_V2 + 1),
             nn.Linear(cfg.spatial_dim + COUNTRY_FEAT_DIM_V2 + 1, cfg.ptr_dim),
         )
         self.country_ptr_out = nn.Linear(cfg.ptr_dim, 1)
 
-        # 6 channels = 1 single-card select (0..109) + 5 joint AR play modes (224..773)
+        # 6 channels = 1 single-card select (0..109) + 5 joint AR play modes (224..773),
+        # each with its own mode-conditioned bilinear query + nonlinear residual!
+        self.card_ptr_q = nn.Linear(cfg.d_model, (1 + NUM_JOINT_MODES) * cfg.ptr_dim)
         self.card_ptr_ctx = nn.Linear(cfg.d_model, cfg.ptr_dim)
         self.card_ptr_feat = nn.Sequential(
             nn.LayerNorm(cfg.spatial_dim + CARD_FEAT_DIM + 1 + NUM_JOINT_MODES),
@@ -840,10 +1021,26 @@ class TwilightStruggleV2Policy(nn.Module):
             nn.init.normal_(blk.x_o.weight, std=0.02 * s_scale)
             nn.init.normal_(blk.s_o.weight, std=0.02 * s_scale)
             nn.init.normal_(blk.ffn.down.weight, std=0.02 * s_scale)
+        # Zero-init FiLM gates so initial (1 + gamma) == 1.0 & scale post-refiner residuals smoothly
+        nn.init.zeros_(self.post_refiner.c_film.weight)
+        nn.init.zeros_(self.post_refiner.c_film.bias)
+        nn.init.zeros_(self.post_refiner.k_film.weight)
+        nn.init.zeros_(self.post_refiner.k_film.bias)
+        p_scale = 1.0 / math.sqrt(2.0 * max(1, self.cfg.post_gnn_layers + self.cfg.post_xattn_layers))
+        for blk in self.post_refiner.post_gnn_layers:
+            nn.init.normal_(blk.x_o.weight, std=0.02 * p_scale)
+            nn.init.normal_(blk.graphormer.gnn_proj.weight, std=0.02 * p_scale)
+            nn.init.normal_(blk.graphormer.o_proj.weight, std=0.02 * p_scale)
+            nn.init.normal_(blk.graphormer.ffn.down.weight, std=0.02 * p_scale)
+        for blk in self.post_refiner.post_xattn_layers:
+            nn.init.normal_(blk.x_o.weight, std=0.02 * p_scale)
+            nn.init.normal_(blk.s_o.weight, std=0.02 * p_scale)
+            nn.init.normal_(blk.ffn.down.weight, std=0.02 * p_scale)
 
     def set_gradient_checkpointing(self, enabled: bool) -> None:
         self.gradient_checkpointing = bool(enabled)
         self.spatial_encoder.gradient_checkpointing = bool(enabled)
+        self.post_refiner.gradient_checkpointing = bool(enabled)
 
     def param_count(self) -> int:
         return sum(p.numel() for p in self.parameters())
@@ -854,7 +1051,7 @@ class TwilightStruggleV2Policy(nn.Module):
 
     @classmethod
     def create_small_test_model(cls) -> "TwilightStruggleV2Policy":
-        """Compact ~2.2M preset for fast deterministic CPU unit tests."""
+        """Compact ~2.5M preset for fast deterministic CPU unit tests."""
         return cls(
             V2ModelConfig(
                 d_model=128,
@@ -866,6 +1063,9 @@ class TwilightStruggleV2Policy(nn.Module):
                 spatial_gnn_layers=2,
                 spatial_xattn_layers=1,
                 spatial_ffn_dim=128,
+                post_gnn_layers=1,
+                post_xattn_layers=1,
+                num_strat_tokens=2,
                 ptr_dim=64,
                 max_seq_len=512,
                 value_scale=2.0,
@@ -952,36 +1152,58 @@ class TwilightStruggleV2Policy(nn.Module):
         k_emb: torch.Tensor,             # [N, 110, S]
         cmat: torch.Tensor,              # [N, 84, 20]
         kmat: torch.Tensor,              # [N, 110, 16]
+        live_ids: torch.Tensor,          # [N, 16] long
+        live_valid: torch.Tensor,        # [N, 16] bool
         legal_mask: torch.Tensor,        # [N, 774] bool
         critic_extra: Optional[torch.Tensor] = None,
         policy_only: bool = False,
     ) -> V2PolicyOutput:
         N = h_dec.shape[0]
-        hd = h_dec.dtype
+        se = self.spatial_encoder
+        # 1. Post-Temporal History-Conditioned FiLM + Country Graphormer + Hand<->Board Refiner
+        h_final, c_ref, k_ref = self.post_refiner(
+            h_dec=h_dec,
+            c_emb=c_emb,
+            k_emb=k_emb,
+            live_ids=live_ids,
+            live_valid=live_valid,
+            a_norm_off=se.a_norm_off,
+            a_sum=se.a_sum,
+            edge_src=se.edge_src,
+            edge_dst=se.edge_dst,
+            bias_bucket=se.bias_bucket,
+        )
+        hd = h_final.dtype
+        inv_sqrt_ptr = 1.0 / math.sqrt(float(self.cfg.ptr_dim))
 
-        raw_logits = self.policy_head(h_dec)  # [N, 774]
+        raw_logits = self.policy_head(h_final)  # [N, 774]
 
-        # Country Entity Pointer (`110..193`)
+        # 2. Bilinear + FiLM Country Entity Pointer (`110..193`)
         c_legal = legal_mask[:, COUNTRY_ACTION_OFFSET : COUNTRY_ACTION_OFFSET + NUM_COUNTRIES].to(dtype=hd).unsqueeze(-1)
-        c_in = torch.cat([c_emb.to(dtype=hd), cmat.to(dtype=hd), c_legal], dim=-1)
-        c_ctx = self.country_ptr_ctx(h_dec).unsqueeze(1)
-        c_delta = self.country_ptr_out(F.silu(c_ctx + self.country_ptr_feat(c_in))).squeeze(-1)  # [N, 84]
+        c_in = torch.cat([c_ref.to(dtype=hd), cmat.to(dtype=hd), c_legal], dim=-1)
+        c_key = self.country_ptr_feat(c_in)                 # [N, 84, ptr_dim]
+        c_q = self.country_ptr_q(h_final).unsqueeze(1)      # [N, 1, ptr_dim]
+        c_dot = (c_q * c_key).sum(dim=-1) * inv_sqrt_ptr    # [N, 84]
+        c_mlp = self.country_ptr_out(F.silu(c_q + c_key)).squeeze(-1)
+        c_delta = c_dot + c_mlp
 
-        # 6-Channel Joint `(Card x PlayMode)` + Single-Card Pointer (`0..109` & `224..773`)
-        k_sel_legal = legal_mask[:, :NUM_CARDS].to(dtype=hd).unsqueeze(-1)  # [N, 110, 1]
+        # 3. 6-Mode Bilinear + FiLM Joint `(Card x PlayMode)` + Single-Card Pointer (`0..109` & `224..773`)
+        k_sel_legal = legal_mask[:, :NUM_CARDS].to(dtype=hd).unsqueeze(-1)
         k_mode_legal = (
             legal_mask[:, JOINT_AR_OFFSET : JOINT_AR_OFFSET + NUM_JOINT_MODES * NUM_CARDS]
             .view(N, NUM_JOINT_MODES, NUM_CARDS)
             .transpose(1, 2)
             .to(dtype=hd)
-        )  # [N, 110, 5]
-        k_in = torch.cat([k_emb.to(dtype=hd), kmat.to(dtype=hd), k_sel_legal, k_mode_legal], dim=-1)
-        k_ctx = self.card_ptr_ctx(h_dec).unsqueeze(1)
-        k_deltas = self.card_ptr_out(F.silu(k_ctx + self.card_ptr_feat(k_in)))  # [N, 110, 6]
-        k_sel_delta = k_deltas[:, :, 0]  # [N, 110]
-        k_joint_delta = k_deltas[:, :, 1:].transpose(1, 2).reshape(N, NUM_JOINT_MODES * NUM_CARDS)  # [N, 550]
+        )
+        k_in = torch.cat([k_ref.to(dtype=hd), kmat.to(dtype=hd), k_sel_legal, k_mode_legal], dim=-1)
+        k_key = self.card_ptr_feat(k_in)                                                    # [N, 110, ptr_dim]
+        k_q = self.card_ptr_q(h_final).view(N, 1 + NUM_JOINT_MODES, self.cfg.ptr_dim)       # [N, 6, ptr_dim]
+        k_dot = torch.matmul(k_key, k_q.transpose(1, 2)) * inv_sqrt_ptr                     # [N, 110, 6]
+        k_ctx = self.card_ptr_ctx(h_final).unsqueeze(1)
+        k_deltas = k_dot + self.card_ptr_out(F.silu(k_ctx + k_key))                         # [N, 110, 6]
+        k_sel_delta = k_deltas[:, :, 0]                                                     # [N, 110]
+        k_joint_delta = k_deltas[:, :, 1:].transpose(1, 2).reshape(N, NUM_JOINT_MODES * NUM_CARDS)
 
-        # Out-of-place delta add (100% autograd-safe!)
         delta_full = torch.cat(
             [
                 k_sel_delta,
@@ -994,20 +1216,20 @@ class TwilightStruggleV2Policy(nn.Module):
         raw_logits = raw_logits + delta_full
 
         if policy_only:
-            value = h_dec.new_zeros((N,), dtype=torch.float32)
-            opp_hand_logits = h_dec.new_zeros((N, NUM_CARDS), dtype=torch.float32)
+            value = h_final.new_zeros((N,), dtype=torch.float32)
+            opp_hand_logits = h_final.new_zeros((N, NUM_CARDS), dtype=torch.float32)
         else:
             if critic_extra is not None:
                 ce = critic_extra.to(dtype=hd)
-                critic_h = h_dec + self.critic_priv_proj(ce[:, :BASE_CRITIC_EXTRA_DIM])
+                critic_h = h_final + self.critic_priv_proj(ce[:, :BASE_CRITIC_EXTRA_DIM])
                 if ce.shape[1] >= BASE_CRITIC_EXTRA_DIM + OPP_MODE_DIM:
                     critic_h = critic_h + self.critic_opp_proj(
                         ce[:, BASE_CRITIC_EXTRA_DIM : BASE_CRITIC_EXTRA_DIM + OPP_MODE_DIM]
                     )
             else:
-                critic_h = h_dec
+                critic_h = h_final
             value = self.value_head(critic_h).squeeze(-1).float() * self.value_scale
-            opp_hand_logits = self.belief_head(h_dec).float()
+            opp_hand_logits = self.belief_head(h_final).float()
 
         masked_logits, probs = self.action_clearance(raw_logits.float(), legal_mask)
         return V2PolicyOutput(
@@ -1039,7 +1261,7 @@ class TwilightStruggleV2Policy(nn.Module):
         device = tok_is_dec.device
 
         # 1. Run Spatial Board-Hand Encoder ONLY on actual decision tokens (zero waste on events/padding!)
-        x_dec_raw, c_emb, k_emb, cmat, kmat = self.spatial_encoder(dec_states)
+        x_dec_raw, c_emb, k_emb, cmat, kmat, live_ids, live_valid = self.spatial_encoder(dec_states)
 
         # 2. Build full interleaved sequence `[B, L, d_model]`
         seq = self._embed_events(ev_act_ids, ev_sides, tok_turns, tok_ars, tok_dec_types)
@@ -1055,9 +1277,9 @@ class TwilightStruggleV2Policy(nn.Module):
         seq_flat = seq.reshape(B * L, self.d_model).index_copy(0, flat_dec_idx, dec_meta_emb)
         h = self.temporal_in_norm(seq_flat.view(B, L, self.d_model))
 
-        # 3. Causal Time-Series Core (exact RoPE positions `0..L-1`, Flash/SDPA `is_causal=True`)
+        # 3. Causal Time-Series Core (exact RoPE positions `0..L-1`, zero CUDA sync via max_pos=L)
         pos = torch.arange(L, device=device, dtype=torch.long)
-        cos, sin = self.rope.get_cos_sin(pos, dtype=h.dtype)
+        cos, sin = self.rope.get_cos_sin(pos, dtype=h.dtype, max_pos=L)
         cos = cos[None, None, :, :]  # [1, 1, L, head_dim]
         sin = sin[None, None, :, :]
         for blk in self.temporal_layers:
@@ -1067,7 +1289,7 @@ class TwilightStruggleV2Policy(nn.Module):
                 h = blk.forward_parallel(h, cos, sin)
         h = self.temporal_out_norm(h)
 
-        # 4. Extract decision hidden states & decode full-resolution Entity Pointer / Critic / Belief heads
+        # 4. Extract decision hidden states & decode Post-Temporal Spatial/Hand Refiner + Pointer Heads
         h_dec = h[tok_is_dec]  # [N_dec, d_model]
         return self._decode_heads(
             h_dec=h_dec,
@@ -1075,6 +1297,8 @@ class TwilightStruggleV2Policy(nn.Module):
             k_emb=k_emb,
             cmat=cmat,
             kmat=kmat,
+            live_ids=live_ids,
+            live_valid=live_valid,
             legal_mask=dec_legal_masks,
             critic_extra=dec_critic_extra,
             policy_only=policy_only,
@@ -1130,7 +1354,7 @@ class TwilightStruggleV2Policy(nn.Module):
         S_max = E_max + 1
 
         # 1. Spatial Board-Hand encode for the `B` new decision states
-        x_dec_raw, c_emb, k_emb, cmat, kmat = self.spatial_encoder(dec_states)
+        x_dec_raw, c_emb, k_emb, cmat, kmat, live_ids, live_valid = self.spatial_encoder(dec_states)
         dec_tok = self._embed_decision_meta(x_dec_raw, dec_turns, dec_ars, dec_types)  # [B, D]
 
         # 2. Pack `[ev_0, ..., ev_{k-1}, dec_tok, pad...]` per stream into `[B, S_max, D]`
@@ -1151,14 +1375,14 @@ class TwilightStruggleV2Policy(nn.Module):
 
         rel_j = torch.arange(S_max, device=device, dtype=torch.long)
         write_pos = cur_lens.unsqueeze(1) + rel_j.unsqueeze(0)  # [B, S_max], strictly < M_write!
-        cos, sin = self.rope.get_cos_sin(write_pos, dtype=h.dtype)
+        cos, sin = self.rope.get_cos_sin(write_pos, dtype=h.dtype, max_pos=M_write)
         cos = cos.unsqueeze(1)  # [B, 1, S_max, head_dim]
         sin = sin.unsqueeze(1)
 
         k_idx = torch.arange(M_write, device=device, dtype=torch.long)[None, None, :]  # [1, 1, M_write]
         attn_mask = (k_idx <= write_pos.unsqueeze(2)).unsqueeze(1)  # [B, 1, S_max, M_write]
 
-        # 4. Run 12 Causal layers, sparsely writing only the S_max new tokens directly into `cache`
+        # 4. Run Causal layers, sparsely writing only the S_max new tokens directly into `cache`
         for l_idx, blk in enumerate(self.temporal_layers):
             h = blk.forward_kv_step(
                 h, cos, sin, cache.k[l_idx], cache.v[l_idx], stream_ids, write_pos, M_write, attn_mask
@@ -1176,6 +1400,8 @@ class TwilightStruggleV2Policy(nn.Module):
             k_emb=k_emb,
             cmat=cmat,
             kmat=kmat,
+            live_ids=live_ids,
+            live_valid=live_valid,
             legal_mask=dec_legal_masks,
             critic_extra=dec_critic_extra,
             policy_only=policy_only,
@@ -1191,7 +1417,7 @@ class TwilightStruggleV2Policy(nn.Module):
         for p in shadow.parameters():
             p.requires_grad_(False)
         if use_bf16:
-            for mod in (shadow.spatial_encoder, shadow.temporal_layers):
+            for mod in (shadow.spatial_encoder, shadow.temporal_layers, shadow.post_refiner):
                 for sub in mod.modules():
                     if isinstance(sub, nn.Linear):
                         sub.weight.data = sub.weight.data.to(torch.bfloat16)
@@ -1278,10 +1504,53 @@ class TwilightStruggleV2Policy(nn.Module):
         return cls.from_checkpoint_payload(cfg_dict, sd, extra_info, device=device)
 
 
+def build_v2_param_groups(
+    model: nn.Module, lr: float, weight_decay: float = 1e-2
+) -> List[Dict[str, Any]]:
+    """Decoupled AdamW param groups: apply weight decay ONLY to 2D+ Linear weights!
+
+    Strictly excludes (weight_decay=0.0):
+      - All Norms (`RMSNorm`, `nn.LayerNorm`, including `q_norm` & `k_norm` so QK logit scale never decays!)
+      - All biases & 1D parameter vectors
+      - All `nn.Embedding` tables (`event_action_embed`, `card_sem_embed`, `struct_bias`, etc.)
+      - Special learnable positional/type token parameters (`live_card_type_embed`, `strat_pos`)
+    """
+    no_decay_ids: set[int] = set()
+    for mod in model.modules():
+        if isinstance(mod, (nn.Embedding, nn.LayerNorm, RMSNorm)):
+            for p in mod.parameters(recurse=False):
+                no_decay_ids.add(id(p))
+
+    decay_params: List[nn.Parameter] = []
+    no_decay_params: List[nn.Parameter] = []
+    for name, p in model.named_parameters():
+        if not p.requires_grad:
+            continue
+        if (
+            id(p) in no_decay_ids
+            or p.ndim < 2
+            or name.endswith(".bias")
+            or "embed" in name
+            or "strat_pos" in name
+        ):
+            no_decay_params.append(p)
+        else:
+            decay_params.append(p)
+    groups: List[Dict[str, Any]] = []
+    if decay_params:
+        groups.append({"params": decay_params, "lr": lr, "weight_decay": float(weight_decay)})
+    if no_decay_params:
+        groups.append({"params": no_decay_params, "lr": lr, "weight_decay": 0.0})
+    return groups
+
+
 __all__ = [
     "KVCache",
+    "PostCountryGraphormerLayer",
+    "PostTemporalSpatialRefiner",
     "V2ModelConfig",
     "V2PolicyOutput",
     "TwilightStruggleV2Policy",
     "atomic_replace",
+    "build_v2_param_groups",
 ]

@@ -1,15 +1,15 @@
 # Twilight Struggle RL
 
-End-to-end **from-scratch Reinforcement Learning** engine, **v2 `202M` Hybrid Causal Time-Series + Spatial Graphormer** ([`v2/README.md`](v2/README.md)), **v1 `102M` GNN + Qwen2** Masked PPO trainer, and interactive **Web Command Board & Steam Companion Advisor** for **Twilight Struggle** (Deluxe Edition + 7 Optional Cards = 110 cards, US +2 handicap).
+End-to-end **from-scratch Reinforcement Learning** engine, **v2.1 `196M` Hybrid Causal Time-Series + Spatial Graphormer & Post-Temporal FiLM Refiner** ([`v2/README.md`](v2/README.md)), **v1 `102M` GNN + Qwen2** Masked PPO trainer, and interactive **Web Command Board & Steam Companion Advisor** for **Twilight Struggle** (Deluxe Edition + 7 Optional Cards = 110 cards, US +2 handicap).
 
 > **Note:** This repository contains source code, unit tests, and the interactive web UI only (no binary `.pt`/`.optim` checkpoint files are checked in).
 
 ## Key Highlights
 
-- **v2 `202M` Hybrid Causal Time-Series + Spatial Graphormer (`v2/`, see [`v2/README.md`](v2/README.md)):**
-  - **100% Custom Architecture (Zero HF LLM Dependency):** 4-layer 512d Country Graphormer + off-diagonal PNA/GIN (`cmat=20` with exact Rule-6.1.1 AR-start reachability and smooth `log1p(inf)`), 2-layer 512d Bidirectional Hand-to-Board Cross-Attention, and a 12-layer × 1024d uncapped Causal Time-Series Core (`RoPE`, `QK-Norm`, `SwiGLU`).
-  - **Full Uncapped Game History + Headline Reveal Fix:** Streams every visible action from Turn-1 Setup through Turn-10 AR8 (including retroactively revealed Headlines) via hole-free incremental KV-cache during rollouts and 1-pass parallel causal Flash/SDPA during Sequence PPO (`< 1e-5` FP32 parity).
-  - **774-Action Joint `(Card × PlayMode)` Space & Exact Chain-Rule v1→v2 Distillation:** Collapses AR card + play-mode selection into a single decision step and distills cleanly from a frozen v1 Champion before pure self-play RL.
+- **v2.1 `196M` Hybrid Causal Time-Series + Spatial Graphormer (`v2/`, see [`v2/README.md`](v2/README.md)):**
+  - **100% Custom Architecture (Zero HF LLM Dependency, `37.3%` Spatial+Readout / `62.7%` Causal Core):** 4L 512d Pre-Temporal Country Graphormer + 2L Hand↔Board Cross-Attention (`cmat=20` Rule-6.1.1 reachability & smooth `log1p(inf)`), 9L × 1024d uncapped Causal Time-Series Core (`RoPE`, `QK-Norm`, `SwiGLU`), and a 2L+2L Post-Temporal History-Conditioned FiLM + Graphormer + Hand↔Board Refiner feeding 6-mode Bilinear+FiLM Entity Pointers.
+  - **Full Uncapped Game History + Headline Reveal Fix:** Streams every visible action from Turn-1 Setup through Turn-10 AR8 (including retroactively revealed Headlines) via hole-free incremental KV-cache during rollouts and 1-pass parallel causal Flash/SDPA during Sequence PPO (`< 1e-5` FP32 parity, zero per-MB CUDA syncs).
+  - **774-Action Joint `(Card × PlayMode)`, V-Trace Off-Policy Exploration & Global BT Elo Gate:** Exact chain-rule v1→v2 distillation, decoupled AdamW weight decay, exact behavior `log μ` + V-trace GAE trace-cutting, per-macrobatch clean KL early-stop, `vf_clip=0.20`, and 2-stage 80-game Global Bradley-Terry Elo gating.
 
 - **Complete 110-Card Twilight Struggle Engine (`engine/`):** Exact 84-country adjacency graph, Early/Mid/Late War decks, 48 persistent effect flags, Space Race, MilOps, DEFCON traps, reshuffle & strict 110-card conservation, atomic decision-stack FSM, and a single-source-of-truth 224-action legal mask.
 - **102M Full-RL + GNN Architecture (`model/hf_policy.py`):** 12-layer × 768d Qwen2 backbone (100% trainable FP32 master weights, BF16 autocast, fused `F.rms_norm`, zero LoRA) + 84-country `BoardGraphConv` GNN + pure entity-aligned Country/Card Pointer Heads + Asymmetric Privileged MSE Critic + Zone-5 Unseen-Card Belief Head + `ActionClearanceLayer` (zero hardcoded strategy rules in RL).
@@ -73,7 +73,7 @@ python -m venv .venv
 source .venv/bin/activate   # Windows PowerShell: .\.venv\Scripts\Activate.ps1
 pip install -r requirements.txt
 
-# 2. Run the full test suite (55 tests: 44 v1 + 11 v2)
+# 2. Run the full test suite (56 tests: 44 v1 + 12 v2)
 python -m pytest -v tests/
 
 # 3. Launch the interactive Board & Steam Companion (/) + Live Dashboard (/dashboard)

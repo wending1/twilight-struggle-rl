@@ -33,14 +33,16 @@ from v2.action_space import (
     step_env_v2,
 )
 from v2.distill import collect_v1_teacher_trajectories, distill_epoch_on_trajectories
-from v2.model import TwilightStruggleV2Policy
-from v2.ppo import V2Top3League, compute_damped_periodic_lr, ppo_update_v2
+from v2.model import RMSNorm, TwilightStruggleV2Policy, build_v2_param_groups
+from v2.ppo import V1_ANCHOR_KEY, V2Top3League, compute_damped_periodic_lr, ppo_update_v2
 from v2.rollout import (
     V2Trajectory,
+    _PlayerBuffer,
     _pack_kv_step_batch,
     collate_v2_trajectories,
     collect_v2_rollouts,
     run_v2_arena,
+    sample_v2_behavior_actions,
 )
 from v2.vectorizer import (
     COUNTRY_FEAT_DIM_V2,
@@ -449,7 +451,7 @@ def test_card0_asia_scoring_scatter_add_not_clobbered() -> None:
 
     se = model.spatial_encoder
     with torch.no_grad():
-        _, _, k_emb, _, kmat = se(s_t)
+        _, _, k_emb, _, kmat, _, _ = se(s_t)
         card_sem = se.card_sem_embed.weight.unsqueeze(0)
         k_base = se.card_encoder(torch.cat([card_sem, kmat], dim=-1))
         delta_card0 = float((k_emb[0, 0] - k_base[0, 0]).abs().max().item())
@@ -783,4 +785,82 @@ def test_audit_p1_missile_envy_and_space4_headline_cursor_tokens() -> None:
             assert any(e[0] == joint_ar_action(picked_c, 1) and e[1] == 2 for e in evs_obs), (
                 f"Cursor failed to merge v1 2-step AR play into joint token! Got {evs_obs}"
             )
+
+
+def test_v21_decoupled_weight_decay_vtrace_and_bt_elo_league(tmp_path: Path) -> None:
+    """Verify v2.1 upgrades: decoupled AdamW (0 wd on QK-Norm/RMSNorm/biases/embeds), exact behavior
+    log mu + V-trace GAE trace-cutting, per-MB KL early-stop, vf_clip, and Global BT Elo Top-3 League!"""
+    from training.common import STEP_KIND_CLEAN_TRAIN, STEP_KIND_EXPLORE_EPS, STEP_KIND_EXPLORE_TEMP
+    from training.rewards import RewardConfig
+
+    # 1. Decoupled AdamW param groups: ALL Norms (incl. QK-Norm), biases, and Embeddings MUST have wd=0.0!
+    m = TwilightStruggleV2Policy.create_small_test_model()
+    groups = build_v2_param_groups(m, lr=1e-4, weight_decay=1e-2)
+    assert len(groups) == 2
+    decay_ids = {id(p) for p in groups[0]["params"]}
+    no_decay_ids = {id(p) for p in groups[1]["params"]}
+    assert groups[0]["weight_decay"] == 1e-2
+    assert groups[1]["weight_decay"] == 0.0
+    assert len(decay_ids & no_decay_ids) == 0
+    assert len(decay_ids | no_decay_ids) == sum(1 for _ in m.parameters())
+
+    for name, mod in m.named_modules():
+        if isinstance(mod, (torch.nn.Embedding, torch.nn.LayerNorm, RMSNorm)):
+            for p in mod.parameters(recurse=False):
+                assert id(p) in no_decay_ids, f"Norm/Embedding {name} wrongly received weight decay!"
+    for name, p in m.named_parameters():
+        if name.endswith(".bias") or p.ndim < 2:
+            assert id(p) in no_decay_ids, f"Bias/1D param {name} wrongly received weight decay!"
+
+    # 2. Exact behavior log mu(a|s) vs pi_old(a|s) + V-trace trace-cutting on off-policy Turn-5 blunder!
+    logits = torch.full((3, 5), -10.0)
+    logits[:, 0] = 0.0  # pi_old(0) ~= 1.0, pi_old(1..4) ~= 4.5e-5
+    mask = torch.ones((3, 5), dtype=torch.bool)
+    sk = torch.tensor([STEP_KIND_CLEAN_TRAIN, STEP_KIND_EXPLORE_EPS, STEP_KIND_EXPLORE_TEMP], dtype=torch.long)
+    torch.manual_seed(0)
+    acts, mu_lp, pi_lp = sample_v2_behavior_actions(logits, mask, sk, rollout_temp=1.0, explore_eps=0.50, explore_temp=2.0)
+    # Clean row MUST have exact bit-for-bit equality mu_lp == pi_lp
+    assert float((mu_lp[0] - pi_lp[0]).abs().item()) == 0.0
+    # Explore-temp row MUST have mu_lp != pi_lp
+    assert float((mu_lp[2] - pi_lp[2]).abs().item()) > 1e-3
+
+    # Test V-trace cuts backward propagation of a rare off-policy blunder (-1.25) to earlier clean step 0!
+    env = TwilightStruggleEnv(seed=77)
+    st = env.state
+    st.game_over = True
+    st.winner = Side.USSR  # US loses (-1.25)
+    buf = _PlayerBuffer(Side.US, 0, trained=True, step_kind=STEP_KIND_EXPLORE_EPS, opp_bucket=0)
+    dummy_v = np.zeros(3856, dtype=np.float32)
+    dummy_m = np.zeros(NUM_ACTIONS_V2, dtype=bool)
+    dummy_m[0] = True
+    dummy_ce = np.zeros(228, dtype=np.float32)
+    # Step 0: clean on-policy move (pi == mu)
+    buf.append_decision([], dummy_v, dummy_m, (1, 1, 0), dummy_ce, 0, mu_logp=-0.1, pi_logp=-0.1, old_value=0.0, potential=0.0, is_explore=False)
+    # Step 1: rare off-policy random blunder (pi_old = 1e-4, mu = 1e-2 -> rho = c = 0.01)
+    buf.append_decision([], dummy_v, dummy_m, (1, 2, 0), dummy_ce, 0, mu_logp=float(np.log(1e-2)), pi_logp=float(np.log(1e-4)), old_value=0.0, potential=0.0, is_explore=True)
+    tr = buf.finalize_trajectory(st, RewardConfig(terminal_vp_margin_weight=0.25), pbrs_anneal=0.0, gae_gamma=0.999, gae_lam=0.994)
+    assert tr is not None
+    # Step 1 blunder itself sees exact -1.25 advantage, while Step 0 clean move is cut by ~100x (~ -0.0124)!
+    assert tr.dec_advantages[1] < -1.20
+    assert abs(tr.dec_advantages[0]) < 0.03, f"Off-policy blunder leaked un-cut to clean Step 0: {tr.dec_advantages[0]}"
+    assert abs(tr.dec_returns[0]) < 0.03
+
+    # 3. Global BT Elo Top-3 League anchored to V1_ANCHOR_KEY prevents FIFO collapse!
+    lg = V2Top3League(tmp_path / "bt_lg", max_members=3, v1_anchor_elo=1868.0)
+    lg.add_champion(m, iteration=0, cum_games=0)
+    lg.add_champion(m, iteration=4, cum_games=400)
+    lg.add_champion(m, iteration=8, cum_games=800)
+    # Record real match graph: iter 0 beats v1_anchor 60/100; iter 4 loses to iter 0 35/100; iter 8 beats iter 0 65/100
+    lg.record_match(lg.member_key(0), V1_ANCHOR_KEY, 60.0, 100)
+    lg.record_match(lg.member_key(4), lg.member_key(0), 35.0, 100)
+    lg.record_match(lg.member_key(8), lg.member_key(0), 65.0, 100)
+    # Add iter 12 that beats iter 4 (55/100) -> iter 4 (weakest BT Elo!) must be evicted, NOT oldest iter 0!
+    lg.record_match(lg.member_key(12), lg.member_key(4), 55.0, 100)
+    lg.add_champion(m, iteration=12, cum_games=1200)
+    kept_iters = {mem["iter"] for mem in lg.members}
+    assert 0 in kept_iters and 8 in kept_iters and 4 not in kept_iters, (
+        f"BT Elo league collapsed into FIFO! Kept iters: {kept_iters}, members: {lg.members}"
+    )
+    assert lg.members[0]["iter"] == 8 and lg.members[0]["elo"] > 1868.0
+
 

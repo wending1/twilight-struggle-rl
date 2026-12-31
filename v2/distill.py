@@ -40,7 +40,7 @@ from v2.action_space import (
     slot_to_v1_mode,
     step_env_v2,
 )
-from v2.model import TwilightStruggleV2Policy
+from v2.model import TwilightStruggleV2Policy, build_v2_param_groups
 from v2.rollout import V2Trajectory, collate_v2_trajectories, run_v2_arena
 from v2.vectorizer import (
     PlayerEventCursor,
@@ -477,7 +477,10 @@ def run_streaming_distillation(
     student.set_gradient_checkpointing(grad_checkpointing)
     print(f"[v2-distill] v2 Student params: {student.param_count() / 1e6:.2f}M", flush=True)
 
-    optimizer = torch.optim.AdamW(student.parameters(), lr=lr, weight_decay=weight_decay, betas=(0.9, 0.95))
+    optimizer = torch.optim.AdamW(
+        build_v2_param_groups(student, lr=lr, weight_decay=weight_decay),
+        betas=(0.9, 0.95),
+    )
     total_ep = max(1, waves * epochs_per_wave)
     ep_done = 0
     history: List[Dict[str, Any]] = []

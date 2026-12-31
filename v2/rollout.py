@@ -22,6 +22,7 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 
 from encoding.action_space import (
     ACT_OP_COUP,
@@ -52,7 +53,6 @@ from training.common import (
     STEP_KIND_EXPLORE_EPS,
     STEP_KIND_EXPLORE_TEMP,
     assign_mirror_pair_modes,
-    sample_mixed_policy_actions,
     tempered_masked_logits,
 )
 from training.rewards import (
@@ -223,6 +223,62 @@ def _pack_kv_step_batch(
     }
 
 
+def sample_v2_behavior_actions(
+    masked_logits: torch.Tensor,
+    mask: torch.Tensor,
+    step_kind: Optional[torch.Tensor] = None,
+    rollout_temp: float = 1.0,
+    explore_eps: float = 0.01,
+    explore_temp: float = 1.25,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Branchless GPU sampler returning `(action, mu_logp, pi_logp)` with exact behavior probabilities!
+
+    - On clean steps (`STEP_KIND_CLEAN_TRAIN`, `STEP_KIND_CLEAN_OPP_UNTRAINED`): `mu == pi_old` identically
+      (`mu_logp == pi_logp` bit-for-bit!).
+    - On `STEP_KIND_EXPLORE_TEMP`: `mu = softmax(logits / explore_temp)`.
+    - On `STEP_KIND_EXPLORE_EPS`: `mu = (1 - eps) * pi_old + eps * Uniform(legal)` (exact mixture!).
+    Returning exact `mu_logp` eliminates off-policy gradient inflation on rare random probes and feeds
+    exact V-trace trace-cutting weights `c_t = min(1, pi_old / mu)` into GAE!
+    """
+    pi_logits = tempered_masked_logits(masked_logits, mask, rollout_temp)
+    pi_log_probs = F.log_softmax(pi_logits, dim=-1)
+    pi_probs = F.softmax(pi_logits, dim=-1) * mask.float()
+    pi_probs = pi_probs / pi_probs.sum(dim=-1, keepdim=True).clamp_min(1e-12)
+
+    if step_kind is None:
+        act_t = torch.distributions.Categorical(probs=pi_probs).sample()
+        pi_lp = pi_log_probs.gather(1, act_t.unsqueeze(1)).squeeze(1)
+        return act_t, pi_lp, pi_lp
+
+    mu_probs = pi_probs
+    if explore_temp != rollout_temp:
+        t_logits = tempered_masked_logits(masked_logits, mask, explore_temp)
+        t_probs = F.softmax(t_logits, dim=-1) * mask.float()
+        t_probs = t_probs / t_probs.sum(dim=-1, keepdim=True).clamp_min(1e-12)
+        is_temp = (step_kind == STEP_KIND_EXPLORE_TEMP).unsqueeze(-1)
+        mu_probs = torch.where(is_temp, t_probs, mu_probs)
+
+    if explore_eps > 0.0:
+        eps = float(explore_eps)
+        n_leg = mask.float().sum(dim=-1, keepdim=True).clamp_min(1.0)
+        unif = mask.float() / n_leg
+        eps_probs = (1.0 - eps) * pi_probs + eps * unif
+        is_eps = (step_kind == STEP_KIND_EXPLORE_EPS).unsqueeze(-1)
+        mu_probs = torch.where(is_eps, eps_probs, mu_probs)
+
+    mu_probs = (mu_probs * mask.float())
+    mu_probs = mu_probs / mu_probs.sum(dim=-1, keepdim=True).clamp_min(1e-12)
+
+    act_t = torch.distributions.Categorical(probs=mu_probs).sample()
+    pi_lp = pi_log_probs.gather(1, act_t.unsqueeze(1)).squeeze(1)
+    mu_p_act = mu_probs.gather(1, act_t.unsqueeze(1)).squeeze(1).clamp_min(1e-12)
+    mu_lp_raw = torch.log(mu_p_act)
+
+    is_clean = (step_kind != STEP_KIND_EXPLORE_EPS) & (step_kind != STEP_KIND_EXPLORE_TEMP)
+    mu_lp = torch.where(is_clean, pi_lp, mu_lp_raw)
+    return act_t, mu_lp, pi_lp
+
+
 @dataclass
 class _PlayerBuffer:
     side: Side
@@ -243,7 +299,8 @@ class _PlayerBuffer:
     dec_masks: List[np.ndarray] = field(default_factory=list)
     dec_cextras: List[np.ndarray] = field(default_factory=list)
     dec_actions: List[int] = field(default_factory=list)
-    dec_logps: List[float] = field(default_factory=list)
+    dec_mu_logps: List[float] = field(default_factory=list)
+    dec_pi_logps: List[float] = field(default_factory=list)
     dec_values: List[float] = field(default_factory=list)
     dec_potentials: List[float] = field(default_factory=list)
     dec_is_explore: List[bool] = field(default_factory=list)
@@ -259,7 +316,8 @@ class _PlayerBuffer:
         meta: Tuple[int, int, int],
         critic_extra: np.ndarray,
         action_id: int,
-        old_logp: float,
+        mu_logp: float,
+        pi_logp: float,
         old_value: float,
         potential: float,
         is_explore: bool,
@@ -284,7 +342,8 @@ class _PlayerBuffer:
         self.dec_masks.append(mask)
         self.dec_cextras.append(critic_extra)
         self.dec_actions.append(action_id)
-        self.dec_logps.append(old_logp)
+        self.dec_mu_logps.append(mu_logp)
+        self.dec_pi_logps.append(pi_logp)
         self.dec_values.append(old_value)
         self.dec_potentials.append(potential)
         self.dec_is_explore.append(is_explore)
@@ -310,14 +369,30 @@ class _PlayerBuffer:
         )
         vals = np.asarray(self.dec_values, dtype=np.float32)
         rews = np.asarray(rewards, dtype=np.float32)
+        mu_lps = np.asarray(self.dec_mu_logps, dtype=np.float32)
+        pi_lps = np.asarray(self.dec_pi_logps, dtype=np.float32)
+
+        # Exact V-trace importance-clipped GAE & critic return targets:
+        #   - On clean on-policy steps (`pi == mu`), rho_t = c_t = 1.0 -> bit-exact standard GAE!
+        #   - On off-policy explore blunders (`pi_old << mu`), rho_t = c_t = min(1, pi_old/mu) cuts
+        #     the backward trace cleanly so random Turn-5 probes never poison Turn-1 clean moves!
+        log_iw = np.clip(pi_lps - mu_lps, -20.0, 20.0)
+        rho = np.minimum(1.0, np.exp(log_iw)).astype(np.float32)
+        c_trace = rho
+
         advs = np.zeros(D, dtype=np.float32)
-        last_gae = 0.0
+        vs_minus_v = np.zeros(D, dtype=np.float32)
+        next_vs_delta = 0.0
         for t in range(D - 1, -1, -1):
             next_v = 0.0 if t == D - 1 else float(vals[t + 1])
-            delta = float(rews[t]) + gae_gamma * next_v - float(vals[t])
-            last_gae = delta + gae_gamma * gae_lam * last_gae
-            advs[t] = last_gae
-        rets = advs + vals
+            td = float(rews[t]) + gae_gamma * next_v - float(vals[t])
+            # Policy advantage at step t sees its own immediate TD + cut downstream V-trace bootstrap
+            advs[t] = td + gae_gamma * gae_lam * next_vs_delta
+            # V-trace critic residual cuts BOTH current off-policy action and downstream trace
+            cur_vs_delta = float(rho[t]) * td + gae_gamma * gae_lam * float(c_trace[t]) * next_vs_delta
+            vs_minus_v[t] = cur_vs_delta
+            next_vs_delta = cur_vs_delta
+        rets = vals + vs_minus_v
         return V2Trajectory(
             tok_is_dec=np.asarray(self.tok_is_dec, dtype=bool),
             ev_act_ids=np.asarray(self.ev_act_ids, dtype=np.int16),
@@ -329,7 +404,7 @@ class _PlayerBuffer:
             dec_legal_masks=np.stack(self.dec_masks, axis=0).astype(bool),
             dec_critic_extra=np.stack(self.dec_cextras, axis=0).astype(np.float32),
             dec_actions=np.asarray(self.dec_actions, dtype=np.int64),
-            dec_old_logp=np.asarray(self.dec_logps, dtype=np.float32),
+            dec_old_logp=mu_lps,
             dec_old_values=vals,
             dec_returns=rets.astype(np.float32),
             dec_advantages=advs,
@@ -654,7 +729,7 @@ def collect_v2_rollouts(
                     dec_critic_extra=packed["dec_critic_extra"],
                     policy_only=False,
                 )
-            act_t, logp_t = sample_mixed_policy_actions(
+            act_t, mu_lp_t, pi_lp_t = sample_v2_behavior_actions(
                 masked_logits=out.masked_logits,
                 mask=packed["dec_legal_masks"],  # type: ignore[arg-type]
                 step_kind=sk_t,
@@ -663,7 +738,8 @@ def collect_v2_rollouts(
                 explore_temp=explore_temp,
             )
             acts_cpu = act_t.tolist()
-            logps_cpu = logp_t.tolist()
+            mu_lps_cpu = mu_lp_t.tolist()
+            pi_lps_cpu = pi_lp_t.tolist()
             vals_cpu = out.value.tolist()
 
             for idx, (slot_i, actor, buf, evs, vec, mask, meta, ce, pot) in enumerate(learner_items):
@@ -687,7 +763,8 @@ def collect_v2_rollouts(
                     meta=meta,
                     critic_extra=ce,
                     action_id=act,
-                    old_logp=float(logps_cpu[idx]),
+                    mu_logp=float(mu_lps_cpu[idx]),
+                    pi_logp=float(pi_lps_cpu[idx]),
                     old_value=float(vals_cpu[idx]),
                     potential=pot,
                     is_explore=is_exp,
@@ -1152,4 +1229,5 @@ __all__ = [
     "collect_v2_rollouts",
     "normalize_v2_trajectory_advantages",
     "run_v2_arena",
+    "sample_v2_behavior_actions",
 ]

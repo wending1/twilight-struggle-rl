@@ -27,10 +27,11 @@ import torch
 import torch.nn.functional as F
 
 from engine.cards import NUM_CARDS
+from eval.elo import solve_global_elo
 from model.inference import resolve_device
 from training.common import tempered_masked_logits
 from training.rewards import RewardConfig
-from v2.model import TwilightStruggleV2Policy, atomic_replace
+from v2.model import TwilightStruggleV2Policy, atomic_replace, build_v2_param_groups
 from v2.rollout import (
     V2Trajectory,
     collate_v2_trajectories,
@@ -85,51 +86,116 @@ def _append_jsonl(path: Path, record: Dict[str, Any]) -> None:
         f.write(json.dumps(record, sort_keys=True) + "\n")
 
 
-class V2Top3League:
-    """Minimal Top-3 Champion League stored cleanly under `<save_dir>/league/`."""
+V1_ANCHOR_KEY = "v1_anchor"
 
-    def __init__(self, save_dir: Path, max_members: int = 3):
+
+class V2Top3League:
+    """True Global Bradley-Terry Elo Top-3 Champion League stored cleanly under `<save_dir>/league/`.
+
+    Eliminates additive Elo ratchet and FIFO collapse by solving exact Global BT Elo
+    (`eval/elo.py:solve_global_elo`) over a persisted head-to-head match graph anchored to
+    the frozen v1 benchmark Champion (`v1_anchor_elo`).
+    """
+
+    def __init__(self, save_dir: Path, max_members: int = 3, v1_anchor_elo: float = 1868.0):
         self.save_dir = save_dir
         self.league_dir = save_dir / "league"
         self.meta_path = save_dir / "league_state.json"
         self.max_members = max(1, int(max_members))
+        self.v1_anchor_elo = float(v1_anchor_elo)
         self.members: List[Dict[str, Any]] = []
+        # Pairwise match graph: "key_a||key_b" (key_a < key_b) -> [wins_a_float, total_games_int]
+        self.pair_matches: Dict[str, List[float]] = {}
         self._load()
+
+    @staticmethod
+    def member_key(iteration: int) -> str:
+        return f"v2_iter_{int(iteration):06d}"
 
     def _load(self) -> None:
         if self.meta_path.exists():
             try:
                 data = json.loads(self.meta_path.read_text(encoding="utf-8"))
                 self.members = [m for m in data.get("members", []) if Path(m["path"]).exists()]
+                for m in self.members:
+                    m.setdefault("key", self.member_key(m["iter"]))
+                self.pair_matches = dict(data.get("pair_matches", {}))
             except Exception:
                 self.members = []
+                self.pair_matches = {}
 
     def _save(self) -> None:
-        _atomic_write_json(self.meta_path, {"members": self.members})
+        _atomic_write_json(
+            self.meta_path,
+            {
+                "v1_anchor_elo": self.v1_anchor_elo,
+                "members": self.members,
+                "pair_matches": self.pair_matches,
+            },
+        )
+
+    def record_match(self, key_a: str, key_b: str, wins_a: float, total_games: int) -> None:
+        if key_a == key_b or total_games <= 0:
+            return
+        if key_a < key_b:
+            pk = f"{key_a}||{key_b}"
+            wa = float(wins_a)
+        else:
+            pk = f"{key_b}||{key_a}"
+            wa = float(total_games) - float(wins_a)
+        cur_w, cur_g = self.pair_matches.get(pk, [0.0, 0])
+        self.pair_matches[pk] = [float(cur_w) + wa, int(cur_g) + int(total_games)]
+        self.recompute_elos()
+
+    def recompute_elos(self) -> Dict[str, float]:
+        """Solve exact Global BT Elo across the full match graph anchored to `V1_ANCHOR_KEY` if present."""
+        pair_stats: Dict[tuple[str, str], tuple[float, int]] = {}
+        for pk, (w, g) in self.pair_matches.items():
+            if "||" not in pk or int(g) <= 0:
+                continue
+            a, b = pk.split("||", 1)
+            pair_stats[(a, b)] = (float(w), int(g))
+        if not pair_stats:
+            return {m["key"]: float(m.get("elo", self.v1_anchor_elo)) for m in self.members}
+
+        elos, _, _ = solve_global_elo(pair_stats, default_mean=self.v1_anchor_elo)
+        if V1_ANCHOR_KEY in elos:
+            shift = self.v1_anchor_elo - elos[V1_ANCHOR_KEY]
+            elos = {k: round(v + shift, 1) for k, v in elos.items()}
+        for m in self.members:
+            if m["key"] in elos:
+                m["elo"] = float(elos[m["key"]])
+        self.members.sort(key=lambda m: (m["elo"], m["iter"]), reverse=True)
+        self._save()
+        return elos
 
     def add_champion(
         self,
         model: TwilightStruggleV2Policy,
         iteration: int,
         cum_games: int,
-        elo: float,
+        elo: Optional[float] = None,
         extra_info: Optional[Dict[str, Any]] = None,
     ) -> str:
         self.league_dir.mkdir(parents=True, exist_ok=True)
-        ckpt_path = self.league_dir / f"v2_iter_{iteration:06d}.pt"
+        key = self.member_key(iteration)
+        ckpt_path = self.league_dir / f"{key}.pt"
         ckpt_str = str(ckpt_path)
         model.save_checkpoint(ckpt_str, extra_info=extra_info)
         # Crash-resume idempotency: replace any prior entry pointing to the same path before sorting/pruning
         self.members = [m for m in self.members if m["path"] != ckpt_str]
+        init_elo = float(elo) if elo is not None else self.v1_anchor_elo
         self.members.append(
             {
+                "key": key,
                 "path": ckpt_str,
                 "iter": int(iteration),
                 "cum_games": int(cum_games),
-                "elo": float(elo),
+                "elo": init_elo,
             }
         )
-        # Keep strictly Top-3 by Elo (tie-break by most recent iteration) and prune evicted files safely!
+        self.recompute_elos()
+        # Keep strictly Top-3 by Global BT Elo (tie-break by most recent iteration) and prune evicted files!
         self.members.sort(key=lambda m: (m["elo"], m["iter"]), reverse=True)
         evicted = self.members[self.max_members :]
         self.members = self.members[: self.max_members]
@@ -145,6 +211,11 @@ class V2Top3League:
                     pass
         self._save()
         return ckpt_str
+
+    def top_elo(self, fallback: Optional[float] = None) -> float:
+        if not self.members:
+            return float(fallback if fallback is not None else self.v1_anchor_elo)
+        return float(max(m["elo"] for m in self.members))
 
     def sample_opponent_path(self, rng: np.random.Generator) -> Optional[str]:
         valid = [m for m in self.members if Path(m["path"]).exists()]
@@ -164,7 +235,8 @@ def ppo_update_v2(
     rollout_temp: float = 1.0,
     clip_low: float = 0.50,
     clip_high: float = 1.00,
-    vf_coef: float = 0.50,
+    vf_coef: float = 0.25,
+    vf_clip: float = 0.20,
     belief_coef: float = 0.15,
     ent_coef: float = 0.0030,
     ent_target: float = 0.50,
@@ -186,6 +258,7 @@ def ppo_update_v2(
     total_clip = 0.0
     total_kl_sum = 0.0
     total_kl_n = 0
+    max_mb_kl = 0.0
     total_steps = 0
     opt_steps = 0
     skipped_nan_steps = 0
@@ -253,6 +326,7 @@ def ppo_update_v2(
             lmask = batch["dec_legal_masks"]
             acts = batch["dec_actions"]
             old_lp = batch["dec_old_logp"]
+            old_val = batch["dec_old_values"]
             advs = batch["dec_advantages"]
             rets = batch["dec_returns"]
             is_exp = batch["dec_is_explore"]
@@ -261,13 +335,19 @@ def ppo_update_v2(
             log_probs_all = F.log_softmax(logits_t, dim=-1)
             new_lp = log_probs_all.gather(1, acts.unsqueeze(1)).squeeze(1)
 
-            log_ratio = torch.clamp(new_lp - old_lp, -20.0, 4.0)
+            # Exact behavior importance ratio (pi_theta / mu), clamped safely at exp(2.0)=7.39 (NO Dual-Clip!)
+            log_ratio = torch.clamp(new_lp - old_lp, -20.0, 2.0)
             ratio = torch.exp(log_ratio)
             surr1 = ratio * advs
             surr2 = torch.clamp(ratio, 1.0 - clip_low, 1.0 + clip_high) * advs
             pol_loss = -torch.min(surr1, surr2).mean()
 
-            vf_loss = F.mse_loss(out.value, rets)
+            # Standard PPO clipped value loss protects shared trunk across ~20 updates/iter (`critic_lr_mult=1.0`)
+            if vf_clip > 0.0:
+                v_clipped = old_val + torch.clamp(out.value - old_val, -vf_clip, vf_clip)
+                vf_loss = torch.max((out.value - rets).pow(2), (v_clipped - rets).pow(2)).mean()
+            else:
+                vf_loss = F.mse_loss(out.value, rets)
             bel_loss = F.binary_cross_entropy_with_logits(
                 out.opp_hand_logits, batch["dec_critic_extra"][:, :NUM_CARDS]
             )
@@ -310,10 +390,14 @@ def ppo_update_v2(
                     skipped_nan_steps += 1
                 optimizer.zero_grad(set_to_none=True)
 
-                # Single macro-batch boundary sync for telemetry & clean-only KL early stop
+                # Single macro-batch boundary sync for telemetry & INSTANTANEOUS per-MB clean KL early stop
                 mb_kl_sum_val = float(acc_kl_sum.item())
+                cur_mb_kl_n = int(acc_kl_n)
+                cur_mb_kl = mb_kl_sum_val / float(cur_mb_kl_n) if cur_mb_kl_n > 0 else 0.0
+                if cur_mb_kl_n >= 256:
+                    max_mb_kl = max(max_mb_kl, cur_mb_kl)
                 total_kl_sum += mb_kl_sum_val
-                total_kl_n += acc_kl_n
+                total_kl_n += cur_mb_kl_n
                 total_pol += float(acc_pol.item())
                 total_vf += float(acc_vf.item())
                 total_bel += float(acc_bel.item())
@@ -332,11 +416,9 @@ def ppo_update_v2(
                 acc_clip.zero_()
                 acc_steps = 0
 
-                if target_kl > 0.0 and total_kl_n >= 512:
-                    running_kl = total_kl_sum / float(total_kl_n)
-                    if running_kl > 1.5 * target_kl:
-                        early_stopped = True
-                        break
+                if target_kl > 0.0 and cur_mb_kl_n >= 256 and cur_mb_kl > 1.5 * target_kl:
+                    early_stopped = True
+                    break
 
     denom = max(1, total_steps)
     return {
@@ -348,6 +430,7 @@ def ppo_update_v2(
         "norm_ent": total_ent / max(1.0, total_multi),
         "clip_frac": total_clip / denom,
         "approx_kl": total_kl_sum / max(1, total_kl_n),
+        "max_mb_kl": max_mb_kl,
         "opt_steps": float(opt_steps),
         "skipped_nan": float(skipped_nan_steps),
         "early_stopped": 1.0 if early_stopped else 0.0,
@@ -375,7 +458,8 @@ class V2CampaignConfig:
     weight_decay: float = 1.0e-2
     clip_low: float = 0.50
     clip_high: float = 1.00
-    vf_coef: float = 0.50
+    vf_coef: float = 0.25
+    vf_clip: float = 0.20
     belief_coef: float = 0.15
     ent_coef: float = 0.0030
     ent_target: float = 0.50
@@ -387,14 +471,16 @@ class V2CampaignConfig:
     explore_temp: float = 1.25
     eval_every: int = 4
     eval_pairs: int = 20
+    v1_anchor_elo: float = 1868.0
     v1_bench_every_gates: int = 2
+    rollback_warmup_iters: int = 5
     grad_checkpointing: bool = True
     seed_base: int = 2_000_000
     max_iters: int = 0  # 0 = run until target_games
 
 
 def run_v2_ppo_campaign(cfg: V2CampaignConfig) -> None:
-    """Crash-safe v2 ~200M Sequence-PPO RL training campaign with Top-3 League & 2-Strike Rollback."""
+    """Crash-safe v2.1 ~200M Sequence-PPO RL campaign with Global BT Elo Top-3 League & 2-Strike Rollback."""
     device = resolve_device()
     save_dir = Path(cfg.save_dir)
     save_dir.mkdir(parents=True, exist_ok=True)
@@ -408,31 +494,36 @@ def run_v2_ppo_campaign(cfg: V2CampaignConfig) -> None:
         policy, info = TwilightStruggleV2Policy.load_checkpoint(str(latest_path), device=device)
         start_iter = int(info.get("iter", 0))
         cum_games = int(info.get("cum_games", 0))
-        champ_elo = float(info.get("champ_elo", 1850.0))
+        champ_iter = int(info.get("champ_iter", 0))
+        champ_elo = float(info.get("champ_elo", cfg.v1_anchor_elo))
         drift_strikes = int(info.get("drift_strikes", 0))
+        rollback_warmup_left = int(info.get("rollback_warmup_left", 0))
         gate_count = int(info.get("gate_count", 0))
         print(f"[v2-ppo] Resuming from {latest_path} (iter={start_iter}, games={cum_games:,}, champ_elo={champ_elo:.1f})", flush=True)
     elif Path(cfg.init_ckpt).exists():
         policy, info = TwilightStruggleV2Policy.load_checkpoint(cfg.init_ckpt, device=device)
         start_iter = 0
         cum_games = 0
-        champ_elo = 1850.0
+        champ_iter = 0
+        champ_elo = float(cfg.v1_anchor_elo)
         drift_strikes = 0
+        rollback_warmup_left = 0
         gate_count = 0
-        print(f"[v2-ppo] Starting fresh v2 RL from {cfg.init_ckpt} ({policy.param_count()/1e6:.2f}M params)", flush=True)
+        print(f"[v2-ppo] Starting fresh v2.1 RL from {cfg.init_ckpt} ({policy.param_count()/1e6:.2f}M params)", flush=True)
     else:
         raise FileNotFoundError(f"Neither {latest_path} nor init_ckpt {cfg.init_ckpt} exists!")
 
     policy.set_gradient_checkpointing(cfg.grad_checkpointing)
-    league = V2Top3League(save_dir, max_members=3)
+    league = V2Top3League(save_dir, max_members=3, v1_anchor_elo=cfg.v1_anchor_elo)
 
     if not champ_path.exists():
-        policy.save_checkpoint(str(champ_path), extra_info={"iter": start_iter, "cum_games": cum_games, "elo": champ_elo})
+        policy.save_checkpoint(str(champ_path), extra_info={"iter": champ_iter, "cum_games": cum_games, "elo": champ_elo})
     if not league.members:
-        league.add_champion(policy, start_iter, cum_games, champ_elo, extra_info={"iter": start_iter, "elo": champ_elo})
+        league.add_champion(policy, champ_iter, cum_games, champ_elo, extra_info={"iter": champ_iter, "elo": champ_elo})
 
     optimizer = torch.optim.AdamW(
-        policy.parameters(), lr=cfg.base_lr, weight_decay=cfg.weight_decay, betas=(0.9, 0.95)
+        build_v2_param_groups(policy, lr=cfg.base_lr, weight_decay=cfg.weight_decay),
+        betas=(0.9, 0.95),
     )
     if latest_path.exists() and optim_path.exists():
         try:
@@ -495,8 +586,8 @@ def run_v2_ppo_campaign(cfg: V2CampaignConfig) -> None:
         t_roll = time.time() - t_r0
         cum_games += int(r_stats["games"])
 
-        # 2. Damped Periodic Cosine LR & Sequence-Batched Masked PPO Update
-        cur_lr = compute_damped_periodic_lr(
+        # 2. Damped Periodic Cosine LR (with post-rollback warmup!) & Sequence-Batched Masked PPO Update
+        sched_lr = compute_damped_periodic_lr(
             step_idx=it - 1,
             base_lr=cfg.base_lr,
             min_lr=cfg.min_lr,
@@ -506,6 +597,13 @@ def run_v2_ppo_campaign(cfg: V2CampaignConfig) -> None:
             floor_decay=cfg.lr_floor_decay,
             min_floor=cfg.lr_min_floor,
         )
+        if rollback_warmup_left > 0:
+            w_tot = max(1, int(cfg.rollback_warmup_iters))
+            w_step = w_tot - rollback_warmup_left + 1
+            cur_lr = sched_lr * (float(w_step) / float(w_tot))
+            rollback_warmup_left -= 1
+        else:
+            cur_lr = sched_lr
         for pg in optimizer.param_groups:
             pg["lr"] = cur_lr
 
@@ -522,6 +620,7 @@ def run_v2_ppo_campaign(cfg: V2CampaignConfig) -> None:
             clip_low=cfg.clip_low,
             clip_high=cfg.clip_high,
             vf_coef=cfg.vf_coef,
+            vf_clip=cfg.vf_clip,
             belief_coef=cfg.belief_coef,
             ent_coef=cfg.ent_coef,
             ent_target=cfg.ent_target,
@@ -540,14 +639,14 @@ def run_v2_ppo_campaign(cfg: V2CampaignConfig) -> None:
         print(
             f"[v2-iter {it:4d} | {cum_games:7,d}g] lr={cur_lr:.2e} | roll={t_roll:.1f}s ppo={t_ppo:.1f}s | "
             f"steps={r_stats['steps']:,} seq={r_stats['avg_seq_len']:.0f}/{r_stats['max_seq_len']} | "
-            f"pkl={p_stats['approx_kl']:.4f} vf0={p_stats['vf_mse_0']:.3f} ev={p_stats['ev_old']:.2f} "
+            f"pkl={p_stats['approx_kl']:.4f}(max={p_stats['max_mb_kl']:.4f}) vf0={p_stats['vf_mse_0']:.3f} ev={p_stats['ev_old']:.2f} "
             f"ent={p_stats['norm_ent']:.3f} clip={p_stats['clip_frac']*100:.1f}% | "
             f"lg={lg_str} uD1={r_stats['unforced_d1_pct']*100:.1f}% hs={r_stats['held_scoring_pct']*100:.1f}% "
             f"realign={r_stats['realign_pct']*100:.2f}% | vram={vram_gb:.2f}GB",
             flush=True,
         )
 
-        # 3. Periodic Head-to-Head Arena Gate vs v2 Champion (+ periodic benchmark vs frozen v1 1854 Champ!)
+        # 3. 2-Stage 80-Game Arena Gate + True Global Bradley-Terry Elo (anchored to frozen v1 Champion!)
         gate_res: Optional[Dict[str, Any]] = None
         v1_res: Optional[Dict[str, Any]] = None
         if cfg.eval_every > 0 and (it % cfg.eval_every == 0):
@@ -560,7 +659,7 @@ def run_v2_ppo_campaign(cfg: V2CampaignConfig) -> None:
             champ_eval = champ_raw.create_rollout_shadow(device=device) if device.type == "cuda" else champ_raw.eval()
             del champ_raw
 
-            gate_res = run_v2_arena(
+            gate_s1 = run_v2_arena(
                 agent_a=rollout_shadow,
                 agent_b=champ_eval,
                 pairs=cfg.eval_pairs,
@@ -570,31 +669,92 @@ def run_v2_ppo_campaign(cfg: V2CampaignConfig) -> None:
                 batch_size=min(40, cfg.eval_pairs * 2),
                 device=device,
             )
+            tot_g = int(gate_s1["games"])
+            tot_w = float(gate_s1["a_wins"]) + 0.5 * float(gate_s1["draws"])
+            tot_ud1 = int(round(gate_s1["a_unforced_d1_pct"] * tot_g))
+            tot_hs = int(round(gate_s1["a_held_scoring_pct"] * tot_g))
+            wr1 = tot_w / max(1, tot_g)
+            ud1_1 = tot_ud1 / max(1, tot_g)
+            hs_1 = tot_hs / max(1, tot_g)
+
+            # Stage-2 40g confirmation ONLY when Stage-1 passes >= 55% & safety guards (eliminates 26.8% coin-flip ratchet!)
+            gate_res = gate_s1
+            if wr1 >= 0.55 and ud1_1 <= 0.08 and hs_1 <= 0.04:
+                gate_s2 = run_v2_arena(
+                    agent_a=rollout_shadow,
+                    agent_b=champ_eval,
+                    pairs=cfg.eval_pairs,
+                    greedy=False,
+                    temperature=1.0,
+                    base_seed=10_000_000 + gate_count * 1000 + 500,
+                    batch_size=min(40, cfg.eval_pairs * 2),
+                    device=device,
+                )
+                g2 = int(gate_s2["games"])
+                tot_g += g2
+                tot_w += float(gate_s2["a_wins"]) + 0.5 * float(gate_s2["draws"])
+                tot_ud1 += int(round(gate_s2["a_unforced_d1_pct"] * g2))
+                tot_hs += int(round(gate_s2["a_held_scoring_pct"] * g2))
+                gate_res = {
+                    **gate_s1,
+                    "games": tot_g,
+                    "a_win_rate": tot_w / max(1, tot_g),
+                    "a_unforced_d1_pct": tot_ud1 / max(1, tot_g),
+                    "a_held_scoring_pct": tot_hs / max(1, tot_g),
+                    "stage2_confirmed": True,
+                }
             del champ_eval
+
             wr = float(gate_res["a_win_rate"])
             ud1 = float(gate_res["a_unforced_d1_pct"])
             hs = float(gate_res["a_held_scoring_pct"])
-            promoted = (wr >= 0.54) and (ud1 <= 0.08) and (hs <= 0.04)
-            severe_drift = (wr < 0.35) or (ud1 > 0.15)
+            # Require combined 80g WR >= 56.25% (>= 45/80) + safety guards for promotion!
+            promoted = bool(gate_res.get("stage2_confirmed", False)) and (wr >= 0.5625) and (ud1 <= 0.08) and (hs <= 0.04)
+            severe_drift = (wr1 < 0.35) or (ud1 > 0.15)
 
+            cand_key = league.member_key(it)
+            prev_champ_key = league.member_key(champ_iter)
             if promoted:
-                elo_gain = 400.0 * math.log10(min(0.95, max(0.05, wr)) / (1.0 - min(0.95, max(0.05, wr))))
-                champ_elo += float(elo_gain)
                 drift_strikes = 0
+                league.record_match(cand_key, prev_champ_key, tot_w, tot_g)
+                # Connect new champion directly to remaining older league members (10 pairs = 20g each)
+                # so Global BT Elo ranks true strength & prevents FIFO eviction of strong older styles!
+                for m_idx, mem in enumerate(list(league.members)):
+                    if mem["key"] in (cand_key, prev_champ_key) or not Path(mem["path"]).exists():
+                        continue
+                    old_m, _ = TwilightStruggleV2Policy.load_checkpoint(mem["path"], device=device)
+                    old_eval = old_m.create_rollout_shadow(device=device) if device.type == "cuda" else old_m.eval()
+                    del old_m
+                    mini = run_v2_arena(
+                        agent_a=rollout_shadow,
+                        agent_b=old_eval,
+                        pairs=max(1, cfg.eval_pairs // 2),
+                        greedy=False,
+                        temperature=1.0,
+                        base_seed=30_000_000 + gate_count * 1000 + m_idx * 100,
+                        batch_size=min(20, cfg.eval_pairs),
+                        device=device,
+                    )
+                    del old_eval
+                    mw = float(mini["a_wins"]) + 0.5 * float(mini["draws"])
+                    league.record_match(cand_key, mem["key"], mw, int(mini["games"]))
+
+                added_path = league.add_champion(
+                    policy, it, cum_games, extra_info={"iter": it, "cum_games": cum_games}
+                )
+                champ_iter = it
+                champ_elo = next((float(m["elo"]) for m in league.members if m["key"] == cand_key), league.top_elo(fallback=champ_elo))
                 policy.save_checkpoint(
                     str(champ_path),
                     extra_info={"iter": it, "cum_games": cum_games, "elo": champ_elo, "gate": gate_res},
-                )
-                added_path = league.add_champion(
-                    policy, it, cum_games, champ_elo, extra_info={"iter": it, "cum_games": cum_games, "elo": champ_elo}
                 )
                 if cached_league_path == added_path:
                     del cached_league_model
                     cached_league_model = None
                     cached_league_path = None
                 print(
-                    f"  [GATE #{gate_count}] PROMOTED NEW v2 CHAMPION! WR={wr*100:.1f}% vs prev champ | "
-                    f"Elo~{champ_elo:.0f} | uD1={ud1*100:.1f}% hs={hs*100:.1f}% realign={gate_res['a_realign_pct']*100:.2f}%",
+                    f"  [GATE #{gate_count}] PROMOTED NEW v2 CHAMPION ({tot_g}g)! WR={wr*100:.1f}% vs {prev_champ_key} | "
+                    f"BT_Elo={champ_elo:.1f} | uD1={ud1*100:.1f}% hs={hs*100:.1f}% realign={gate_res['a_realign_pct']*100:.2f}%",
                     flush=True,
                 )
             else:
@@ -605,23 +765,29 @@ def run_v2_ppo_campaign(cfg: V2CampaignConfig) -> None:
                         flush=True,
                     )
                     if drift_strikes >= 2:
-                        print("  [ROLLBACK] 2 consecutive severe-drift gates -> snapping learner back to v2 Champion!", flush=True)
+                        print(
+                            f"  [ROLLBACK] 2 consecutive severe-drift gates -> snapping to v2 Champion + "
+                            f"{cfg.rollback_warmup_iters}-iter AdamW warmup!",
+                            flush=True,
+                        )
                         restored, _ = TwilightStruggleV2Policy.load_checkpoint(str(champ_path), device="cpu")
                         policy.load_state_dict(restored.state_dict(), strict=True)
                         del restored
                         optimizer = torch.optim.AdamW(
-                            policy.parameters(), lr=cur_lr, weight_decay=cfg.weight_decay, betas=(0.9, 0.95)
+                            build_v2_param_groups(policy, lr=cur_lr, weight_decay=cfg.weight_decay),
+                            betas=(0.9, 0.95),
                         )
                         drift_strikes = 0
+                        rollback_warmup_left = max(1, int(cfg.rollback_warmup_iters))
                 else:
                     drift_strikes = 0
                     print(
-                        f"  [GATE #{gate_count}] Kept Champion (cand WR={wr*100:.1f}%, uD1={ud1*100:.1f}%, "
+                        f"  [GATE #{gate_count}] Kept Champion ({tot_g}g cand WR={wr*100:.1f}%, uD1={ud1*100:.1f}%, "
                         f"hs={hs*100:.1f}%, realign={gate_res['a_realign_pct']*100:.2f}%)",
                         flush=True,
                     )
 
-            # Periodic objective external yardstick vs frozen v1 1854 Champion!
+            # Periodic objective external yardstick vs frozen v1 Champion (anchors Global BT Elo!)
             if (
                 cfg.v1_bench_every_gates > 0
                 and (gate_count % cfg.v1_bench_every_gates == 0)
@@ -641,11 +807,15 @@ def run_v2_ppo_campaign(cfg: V2CampaignConfig) -> None:
                     batch_size=min(40, cfg.eval_pairs * 2),
                     device=device,
                 )
+                vw = float(v1_res["a_wins"]) + 0.5 * float(v1_res["draws"])
+                ckey = league.member_key(champ_iter)
+                league.record_match(ckey, V1_ANCHOR_KEY, vw, int(v1_res["games"]))
+                champ_elo = next((float(m["elo"]) for m in league.members if m["key"] == ckey), league.top_elo(fallback=champ_elo))
                 print(
-                    f"  [v2 Champ vs Frozen v1 1854 Champ ({v1_res['games']}g, T=1.0)] "
+                    f"  [v2 Champ vs Frozen v1 {cfg.v1_anchor_elo:.0f} Champ ({v1_res['games']}g, T=1.0)] "
                     f"WR={v1_res['a_win_rate']*100:.1f}% (US {v1_res['a_win_rate_us']*100:.1f}% / "
-                    f"USSR {v1_res['a_win_rate_ussr']*100:.1f}%) | uD1={v1_res['a_unforced_d1_pct']*100:.1f}% | "
-                    f"realign={v1_res['a_realign_pct']*100:.2f}%",
+                    f"USSR {v1_res['a_win_rate_ussr']*100:.1f}%) | BT_Elo={champ_elo:.1f} | "
+                    f"uD1={v1_res['a_unforced_d1_pct']*100:.1f}% | realign={v1_res['a_realign_pct']*100:.2f}%",
                     flush=True,
                 )
                 del champ_now_eval
@@ -658,8 +828,10 @@ def run_v2_ppo_campaign(cfg: V2CampaignConfig) -> None:
             extra_info={
                 "iter": it,
                 "cum_games": cum_games,
+                "champ_iter": champ_iter,
                 "champ_elo": champ_elo,
                 "drift_strikes": drift_strikes,
+                "rollback_warmup_left": rollback_warmup_left,
                 "gate_count": gate_count,
             },
         )
