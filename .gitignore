@@ -1,0 +1,31 @@
+# Model checkpoints, optimizer states & training artifacts (code-only repo)
+checkpoints/
+archive_legacy_checkpoints/
+replays/
+*.pt
+*.pth
+*.ckpt
+*.optim
+*.bin
+*.safetensors
+*.onnx
+
+# Python virtual environments & caches
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+build/
+dist/
+
+# Logs, temporary files & OS metadata
+*.log
+*.tmp
+.DS_Store
+Thumbs.db

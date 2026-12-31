@@ -1,0 +1,1690 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Twilight Struggle RL — Playable Command Table</title>
+<style>
+  :root {
+    --bg: #070c16;
+    --panel: #0f1626;
+    --panel2: #162035;
+    --border: #243350;
+    --border-soft: #1a253c;
+    --text: #edf3fc;
+    --muted: #8da2c4;
+    --dim: #5d7294;
+    --us: #2563eb;
+    --us-lt: #60a5fa;
+    --ussr: #dc2626;
+    --ussr-lt: #f87171;
+    --neutral: #d97706;
+    --gold: #fbbf24;
+    --legal: #22d3ee;
+    --ok: #22c55e;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; font-family: 'Segoe UI', system-ui, -apple-system, sans-serif; }
+  body { background: var(--bg); color: var(--text); display: flex; flex-direction: column; height: 100vh; overflow: hidden; user-select: none; }
+
+  /* 1. Top Command Header */
+  header {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 6px 12px; background: linear-gradient(180deg, #131c30, #0d1424);
+    border-bottom: 1px solid var(--border); gap: 8px; flex-wrap: wrap; z-index: 10;
+  }
+  .brand { display: flex; align-items: center; gap: 8px; font-weight: 800; font-size: 13.5px; letter-spacing: 0.6px; }
+  .brand-title { background: linear-gradient(90deg, #93c5fd, #f8fafc, #fca5a5); -webkit-background-clip: text; -webkit-text-fill-color: transparent; }
+  .badge { padding: 2px 8px; border-radius: 999px; font-size: 10.5px; font-weight: 700; background: #1a253c; border: 1px solid #2e4063; white-space: nowrap; }
+  .badge.ew { color: #93c5fd; border-color: #3b82f6; background: rgba(59,130,246,0.14); }
+  .badge.mw { color: #fde68a; border-color: #f59e0b; background: rgba(245,158,11,0.14); }
+  .badge.lw { color: #fca5a5; border-color: #ef4444; background: rgba(239,68,68,0.16); }
+  .badge.us { background: rgba(37,99,235,0.22); color: #93c5fd; border-color: #3b82f6; }
+  .badge.ussr { background: rgba(220,38,38,0.22); color: #fca5a5; border-color: #ef4444; }
+  .badge.over { background: rgba(251,191,36,0.22); color: #fde68a; border-color: #fbbf24; }
+
+  .controls { display: flex; gap: 5px; align-items: center; flex-wrap: wrap; }
+  select, button {
+    background: #19243b; color: var(--text); border: 1px solid #304469;
+    padding: 4px 9px; border-radius: 6px; font-size: 11px; font-weight: 600;
+  }
+  button { cursor: pointer; transition: 0.12s; }
+  button:hover { background: #263656; border-color: #4b6594; }
+  button:disabled { opacity: 0.45; cursor: not-allowed; }
+  button.primary { background: #1d4ed8; border-color: #3b82f6; color: #fff; }
+  button.primary:hover { background: #2563eb; }
+  button.play-btn { background: #15803d; border-color: #22c55e; color: #f0fdf4; }
+  button.play-btn:hover { background: #16a34a; }
+  button.action-btn { background: #0e7490; border-color: #22d3ee; color: #ecfeff; padding: 5px 11px; font-size: 11.5px; box-shadow: 0 0 8px rgba(34,211,238,0.22); }
+  button.action-btn:hover { background: #0891b2; transform: translateY(-1px); }
+  a.nav-lb { background: #78350f; color: #fde68a; border: 1px solid #f59e0b; padding: 4px 9px; border-radius: 6px; font-size: 11px; font-weight: 700; text-decoration: none; }
+  a.nav-lb:hover { background: #92400e; }
+
+  /* 2. Compact Steam-Style Tracks Strip */
+  .tracks-ribbon {
+    display: grid; grid-template-columns: 1.35fr 1.05fr 0.95fr 1.65fr;
+    gap: 6px; padding: 5px 12px; background: #0b111e; border-bottom: 1px solid var(--border);
+  }
+  .track-card {
+    background: var(--panel); border: 1px solid var(--border-soft); border-radius: 6px; padding: 4px 8px;
+    display: flex; flex-direction: column; gap: 3px;
+  }
+  .track-hdr { display: flex; justify-content: space-between; align-items: center; font-size: 9.5px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.5px; font-weight: 700; }
+  .track-hdr strong { color: var(--text); font-size: 11px; text-transform: none; }
+
+  /* VP Tug-of-War */
+  .vp-bar-wrap { position: relative; height: 14px; background: linear-gradient(90deg, rgba(220,38,38,0.42) 0%, #151e30 50%, rgba(37,99,235,0.42) 100%); border-radius: 4px; border: 1px solid #2b3c5e; overflow: hidden; }
+  .vp-zero { position: absolute; left: 50%; top: 0; bottom: 0; width: 2px; background: #94a3b8; z-index: 2; }
+  .vp-fill { position: absolute; top: 1px; bottom: 1px; border-radius: 2px; transition: all 0.25s ease; }
+  .vp-ticks { display: flex; justify-content: space-between; font-size: 8.5px; color: var(--dim); }
+
+  /* DEFCON 5..1 */
+  .defcon-cells { display: grid; grid-template-columns: repeat(5, 1fr); gap: 3px; }
+  .def-cell { text-align: center; padding: 2px 2px; border-radius: 4px; font-size: 10px; font-weight: 800; background: #141d30; color: #526480; border: 1px solid #23304a; }
+  .def-cell.active-5 { background: #14532d; color: #86efac; border-color: #22c55e; }
+  .def-cell.active-4 { background: #1e3a5f; color: #93c5fd; border-color: #3b82f6; }
+  .def-cell.active-3 { background: #713f12; color: #fde047; border-color: #eab308; }
+  .def-cell.active-2 { background: #7c2d12; color: #fdba74; border-color: #f97316; box-shadow: 0 0 8px rgba(249,115,22,0.55); }
+  .def-cell.active-1 { background: #7f1d1d; color: #fecaca; border-color: #ef4444; box-shadow: 0 0 10px rgba(239,68,68,0.85); }
+  .def-note { font-size: 9px; color: #94a3b8; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+  /* MilOps */
+  .mil-row { display: flex; align-items: center; gap: 5px; font-size: 9.5px; }
+  .mil-label { width: 30px; font-weight: 800; }
+  .mil-cells { display: grid; grid-template-columns: repeat(5, 1fr); gap: 2px; flex: 1; }
+  .mil-cell { height: 9px; border-radius: 2px; background: #151f33; border: 1px solid #263552; }
+  .mil-cell.req { border-color: #f59e0b; }
+  .mil-cell.filled-us { background: var(--us); }
+  .mil-cell.filled-ussr { background: var(--ussr); }
+
+  /* Space Race (0..8) */
+  .space-cells { display: grid; grid-template-columns: repeat(9, 1fr); gap: 2px; }
+  .sp-cell { background: #141d30; border: 1px solid #253450; border-radius: 4px; padding: 1px 2px; text-align: center; min-height: 26px; display: flex; flex-direction: column; justify-content: space-between; }
+  .sp-cell.perk { border-color: #475569; background: #18233a; }
+  .sp-num { color: #64748b; font-weight: 700; font-size: 8px; }
+  .sp-tokens { display: flex; justify-content: center; gap: 2px; }
+  .sp-tok { width: 12px; height: 12px; border-radius: 50%; font-size: 7.5px; font-weight: 800; line-height: 12px; color: #fff; }
+  .sp-tok.us { background: var(--us); }
+  .sp-tok.ussr { background: var(--ussr); }
+
+  /* 3. Main Split: Spacious Map + Sleek 320px Collapsible Sidebar */
+  main { display: grid; grid-template-columns: 1fr 324px; flex: 1; overflow: hidden; }
+  main.wide-map { grid-template-columns: 1fr 0px; }
+  .left-col { display: flex; flex-direction: column; overflow: hidden; min-width: 0; }
+
+  /* Action Prompt & Active Card Ribbon */
+  .prompt-bar {
+    padding: 6px 12px; background: #0e1627; border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; min-height: 40px;
+  }
+  .prompt-left { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .prompt-text { font-size: 12.5px; font-weight: 700; color: #38bdf8; }
+  .ops-pill { padding: 2px 8px; border-radius: 999px; background: rgba(251,191,36,0.18); border: 1px solid #f59e0b; color: #fde68a; font-size: 11px; font-weight: 800; }
+  .active-card-chip { padding: 2px 8px; border-radius: 5px; font-size: 11px; font-weight: 700; border: 1px solid #334155; background: #172136; }
+  .meta-btns { display: flex; gap: 6px; flex-wrap: wrap; }
+
+  /* Last AI Turn Ticker */
+  .bot-banner {
+    display: none; padding: 4px 12px; background: rgba(15, 23, 42, 0.94); border-bottom: 1px solid #1e3a5f;
+    font-size: 11px; color: #cbd5e1; align-items: center; justify-content: space-between; gap: 8px;
+  }
+  .bot-banner.show { display: flex; }
+  .bot-banner strong { color: #fde68a; }
+
+  /* Chess-Engine Live Value Bar & Steam Companion Strip */
+  .eval-strip {
+    display: flex; align-items: center; gap: 10px; padding: 4px 12px;
+    background: #0a1120; border-bottom: 1px solid var(--border-soft); font-size: 11px;
+  }
+  .eval-bar-wrap {
+    flex: 1; max-width: 340px; height: 15px; border-radius: 4px; overflow: hidden;
+    background: #dc2626; border: 1px solid #334155; position: relative; display: flex;
+  }
+  .eval-bar-us { height: 100%; background: linear-gradient(90deg, #1d4ed8, #3b82f6); transition: width 0.3s ease; }
+  .eval-bar-mid { position: absolute; left: 50%; top: 0; bottom: 0; width: 1.5px; background: rgba(255,255,255,0.45); }
+  .eval-rec-btn {
+    padding: 2px 8px; border-radius: 5px; font-size: 10.5px; font-weight: 700;
+    background: rgba(34,211,238,0.14); border: 1px solid #22d3ee; color: #a5f3fc; cursor: pointer;
+  }
+  .eval-rec-btn:hover { background: rgba(34,211,238,0.28); color: #fff; }
+
+  .companion-strip {
+    display: none; flex-wrap: wrap; align-items: center; gap: 7px; padding: 5px 12px;
+    background: linear-gradient(180deg, #121c33, #0d1527); border-bottom: 1px solid #2c436e; font-size: 11px;
+  }
+  .companion-strip.open { display: flex; }
+  .comp-group { display: inline-flex; align-items: center; gap: 4px; background: #0a1020; border: 1px solid #233352; border-radius: 6px; padding: 3px 7px; }
+  .die-btn {
+    width: 22px; height: 22px; padding: 0; border-radius: 4px; font-size: 11px; font-weight: 800;
+    background: #1b2842; border: 1px solid #354c77; color: #fde68a;
+  }
+  .die-btn:hover { background: #2a3f66; border-color: #fbbf24; }
+  .comp-input {
+    background: #131d33; color: #edf3fc; border: 1px solid #304469; border-radius: 5px; padding: 3px 6px; font-size: 11px;
+  }
+  .modal-bg {
+    display: none; position: fixed; inset: 0; background: rgba(5,8,15,0.84); z-index: 110;
+    align-items: center; justify-content: center;
+  }
+  .modal-box {
+    width: min(760px, 94vw); max-height: 86vh; background: #101728; border: 1px solid #38bdf8;
+    border-radius: 10px; display: flex; flex-direction: column; overflow: hidden;
+  }
+  .hand-picker-grid {
+    display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
+    gap: 5px; overflow-y: auto; padding: 10px; max-height: 55vh;
+  }
+  .hp-item {
+    display: flex; align-items: center; gap: 6px; padding: 5px 7px; border-radius: 5px;
+    background: #162036; border: 1px solid #273756; font-size: 11px; cursor: pointer;
+  }
+  .hp-item.sel { background: #163a5f; border-color: #38bdf8; }
+
+  /* Map Canvas (Pan + Zoom + Region Jump Overlay) */
+  .map-wrap {
+    flex: 1; position: relative; overflow: hidden;
+    background: radial-gradient(ellipse at 50% 42%, #13223b 0%, #09111f 62%, #060a13 100%);
+    cursor: grab;
+  }
+  .map-wrap.dragging { cursor: grabbing; }
+  svg#board-svg { width: 100%; height: 100%; display: block; }
+
+  /* Floating Region Camera Toolbar */
+  .map-toolbar {
+    position: absolute; top: 8px; right: 10px; z-index: 15;
+    display: flex; gap: 4px; align-items: center; flex-wrap: wrap;
+    background: rgba(10,15,28,0.86); border: 1px solid #2b3c5e; border-radius: 8px; padding: 4px 6px;
+    backdrop-filter: blur(6px);
+  }
+  .cam-btn {
+    padding: 3px 7px; font-size: 10px; font-weight: 700; border-radius: 5px;
+    background: #162238; border: 1px solid #2a3c5e; color: #cbd5e1; cursor: pointer;
+  }
+  .cam-btn:hover, .cam-btn.active { background: #1d4ed8; border-color: #60a5fa; color: #fff; }
+
+  /* Floating Map Legend (Bottom-Left) */
+  .map-legend {
+    position: absolute; bottom: 8px; left: 10px; z-index: 15;
+    display: flex; gap: 10px; align-items: center;
+    background: rgba(10,15,28,0.84); border: 1px solid #243350; border-radius: 7px; padding: 4px 9px;
+    font-size: 10px; color: #94a3b8; pointer-events: none;
+  }
+  .leg-dot { display: inline-block; width: 9px; height: 9px; border-radius: 2px; margin-right: 4px; vertical-align: middle; }
+
+  /* SVG Map Elements (Playdek / GMT Steam Style!) */
+  .reg-zone { opacity: 0.14; pointer-events: none; }
+  .reg-title { font-size: 17px; font-weight: 900; letter-spacing: 3.5px; opacity: 0.24; pointer-events: none; }
+  .edge { stroke: #475f8a; stroke-width: 1.7; opacity: 0.55; transition: stroke 0.1s, opacity 0.1s; }
+  .edge.sea { stroke-dasharray: 6, 4; stroke: #38bdf8; opacity: 0.38; }
+  .edge.sp { stroke-dasharray: 5, 4; stroke: #94a3b8; opacity: 0.45; }
+  .edge.hi { stroke: #fbbf24 !important; stroke-width: 3.2 !important; opacity: 0.98 !important; }
+
+  .country-node { cursor: default; }
+  .country-node.legal { cursor: pointer; }
+  .country-node.legal .c-frame { stroke: #22d3ee; stroke-width: 2.8; filter: drop-shadow(0 0 7px rgba(34,211,238,0.9)); }
+  .country-node.legal:hover .c-frame { stroke: #ffffff; stroke-width: 3.2; }
+  .country-node.changed .c-frame { stroke: #fbbf24; stroke-width: 2.6; filter: drop-shadow(0 0 7px rgba(251,191,36,0.85)); }
+  .country-node.nb-hi .c-frame { stroke: #fde047; stroke-width: 2.2; }
+
+  .c-frame { fill: #121b2d; stroke: #3a4e73; stroke-width: 1.3; rx: 5; }
+  .c-frame.bg-card { stroke: #c084fc; stroke-width: 1.9; }
+  .c-hdr-txt { font-size: 9.6px; font-weight: 800; fill: #f8fafc; pointer-events: none; }
+  .c-stab-box { fill: #0a0f1c; stroke: #fbbf24; stroke-width: 1; rx: 2.5; }
+  .c-stab-txt { font-size: 9.8px; font-weight: 900; fill: #fde047; text-anchor: middle; pointer-events: none; }
+  .c-sea-tag { font-size: 7px; font-weight: 900; fill: #34d399; pointer-events: none; }
+
+  .inf-slot { rx: 3; stroke-width: 1.1; }
+  .inf-slot.empty { fill: #0c1322; stroke: #24334f; }
+  .inf-slot.us-pres { fill: rgba(37,99,235,0.22); stroke: #3b82f6; }
+  .inf-slot.us-ctrl { fill: #2563eb; stroke: #93c5fd; stroke-width: 1.4; }
+  .inf-slot.su-pres { fill: rgba(220,38,38,0.22); stroke: #ef4444; }
+  .inf-slot.su-ctrl { fill: #dc2626; stroke: #fca5a5; stroke-width: 1.4; }
+  .inf-num { font-size: 14px; font-weight: 900; text-anchor: middle; pointer-events: none; }
+  .inf-num.us-pres { fill: #7cb4ff; }
+  .inf-num.us-ctrl { fill: #ffffff; }
+  .inf-num.su-pres { fill: #ff8f92; }
+  .inf-num.su-ctrl { fill: #ffffff; }
+
+  #tooltip {
+    position: absolute; pointer-events: none; display: none; z-index: 30;
+    background: rgba(8,13,24,0.96); border: 1px solid #38bdf8; border-radius: 7px;
+    padding: 8px 11px; font-size: 11.5px; line-height: 1.42; color: var(--text);
+    box-shadow: 0 8px 24px rgba(0,0,0,0.65); max-width: 245px;
+  }
+
+  /* 4. Steam-Style Bottom Hand Tray (With Pinned China Card + Hover Lift!) */
+  .hand-tray {
+    height: 170px; background: linear-gradient(180deg, #10182a, #0b111e);
+    border-top: 1px solid var(--border); padding: 6px 12px; display: flex; flex-direction: column; gap: 5px;
+  }
+  .hand-header { display: flex; justify-content: space-between; align-items: center; font-size: 11px; color: var(--muted); font-weight: 700; }
+  .hand-body { display: flex; gap: 10px; flex: 1; min-height: 0; align-items: stretch; }
+  .cards-row { display: flex; gap: 8px; overflow-x: auto; flex: 1; padding: 3px 2px 4px; align-items: stretch; }
+
+  .card {
+    min-width: 172px; max-width: 172px; background: #162036; border: 1px solid #2e4063;
+    border-radius: 8px; display: flex; flex-direction: column; overflow: hidden;
+    font-size: 11px; opacity: 0.56; transition: transform 0.12s, box-shadow 0.12s, opacity 0.12s;
+  }
+  .card.legal { opacity: 1.0; cursor: pointer; border-color: #22d3ee; box-shadow: 0 0 10px rgba(34,211,238,0.28); }
+  .card.legal:hover { transform: translateY(-5px); box-shadow: 0 8px 18px rgba(34,211,238,0.38); z-index: 5; }
+  .card-hdr {
+    display: flex; align-items: center; justify-content: space-between; padding: 4px 7px; font-weight: 800; font-size: 10.5px; color: #fff;
+  }
+  .card.US .card-hdr { background: linear-gradient(90deg, #1d4ed8, #2563eb); }
+  .card.USSR .card-hdr { background: linear-gradient(90deg, #b91c1c, #dc2626); }
+  .card.NEUTRAL .card-hdr { background: linear-gradient(90deg, #92400e, #b45309); }
+  .card.SCORING .card-hdr { background: linear-gradient(90deg, #4c1d95, #6d28d9); }
+  .ops-star {
+    display: inline-flex; align-items: center; justify-content: center;
+    width: 20px; height: 20px; border-radius: 50%; background: rgba(0,0,0,0.35); border: 1px solid rgba(255,255,255,0.4);
+    font-size: 11px; font-weight: 900; color: #fde047;
+  }
+  .card-body { padding: 5px 7px; display: flex; flex-direction: column; gap: 3px; flex: 1; }
+  .card-title { font-weight: 800; font-size: 11px; color: #f8fafc; line-height: 1.2; }
+  .card-text { font-size: 9.7px; color: #b8c7e0; line-height: 1.28; overflow-y: auto; flex: 1; }
+
+  .china-slot {
+    width: 152px; flex-shrink: 0; border-radius: 8px; border: 1.5px solid #991b1b;
+    background: linear-gradient(145deg, #3b0d14, #1b0b12); padding: 6px 8px;
+    display: flex; flex-direction: column; justify-content: space-between; font-size: 10.5px; opacity: 0.72;
+  }
+  .china-slot.legal { opacity: 1.0; cursor: pointer; border-color: #fbbf24; box-shadow: 0 0 12px rgba(251,191,36,0.4); }
+  .china-slot.legal:hover { transform: translateY(-4px); }
+
+  /* 5. Compact Tabbed Right Sidebar */
+  .sidebar { background: var(--panel); border-left: 1px solid var(--border); display: flex; flex-direction: column; overflow: hidden; }
+  main.wide-map .sidebar { display: none; }
+  .tabs { display: grid; grid-template-columns: repeat(3, 1fr); background: #0a101d; border-bottom: 1px solid var(--border); }
+  .tab-btn {
+    padding: 8px 4px; text-align: center; font-size: 11px; font-weight: 700; color: var(--muted);
+    cursor: pointer; border: none; background: transparent; border-bottom: 2px solid transparent; border-radius: 0;
+  }
+  .tab-btn.active { color: #38bdf8; border-bottom-color: #38bdf8; background: var(--panel); }
+  .tab-content { flex: 1; overflow-y: auto; padding: 8px 10px; display: none; flex-direction: column; gap: 8px; }
+  .tab-content.active { display: flex; }
+
+  .section { background: #0c1221; border: 1px solid var(--border-soft); border-radius: 7px; padding: 8px 9px; }
+  .section h3 { font-size: 10px; text-transform: uppercase; letter-spacing: 0.6px; color: var(--muted); margin-bottom: 6px; display: flex; justify-content: space-between; }
+
+  table { width: 100%; border-collapse: collapse; font-size: 10.5px; }
+  th, td { padding: 4px 4px; text-align: left; border-bottom: 1px solid #1a253c; }
+  th { color: var(--dim); font-size: 9.5px; text-transform: uppercase; }
+  .vp-pos { color: #60a5fa; font-weight: 800; }
+  .vp-neg { color: #f87171; font-weight: 800; }
+
+  .pill-list { display: flex; flex-wrap: wrap; gap: 4px; }
+  .eff-pill { padding: 2px 6px; border-radius: 4px; font-size: 10px; font-weight: 600; background: #19243b; border: 1px solid #2e4063; color: #cbd5e1; }
+  .kv-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px; }
+  .kv { background: #141e33; padding: 4px 5px; border-radius: 5px; text-align: center; }
+  .kv span { display: block; font-size: 9px; color: var(--muted); }
+  .kv strong { font-size: 12px; }
+
+  .subtabs { display: flex; gap: 4px; margin-bottom: 6px; }
+  .subtab { padding: 3px 7px; font-size: 10px; border-radius: 5px; background: #162035; color: var(--muted); cursor: pointer; border: 1px solid #283858; }
+  .subtab.active { background: #0e7490; color: #fff; border-color: #22d3ee; }
+
+  .hist-row {
+    display: grid; grid-template-columns: 42px 34px 1fr; gap: 4px; align-items: center;
+    padding: 4px 6px; background: #141d31; border-radius: 5px; font-size: 10px; margin-bottom: 4px;
+    border-left: 3px solid #475569;
+  }
+  .hist-row.US { border-left-color: var(--us); }
+  .hist-row.USSR { border-left-color: var(--ussr); }
+  .hist-row.NEUTRAL { border-left-color: var(--neutral); }
+
+  .prob-row { display: flex; justify-content: space-between; font-size: 10.5px; margin-bottom: 2px; }
+  .prob-bar-bg { height: 5px; background: #1b2740; border-radius: 3px; overflow: hidden; margin-bottom: 5px; }
+  .prob-bar-fill { height: 100%; background: var(--legal); }
+  .prob-bar-fill.belief { background: #a855f7; }
+  .log-list { font-size: 10.5px; color: #c8d5ec; max-height: 360px; overflow-y: auto; display: flex; flex-direction: column; gap: 4px; user-select: text; }
+  .log-item { padding: 4px 6px; background: #141d30; border-radius: 4px; line-height: 1.3; }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <span class="brand-title">TWILIGHT STRUGGLE RL</span>
+    <span id="hdr-stage" class="badge ew">EARLY WAR</span>
+    <span id="hdr-turn" class="badge">Turn 1 · AR 0/6</span>
+    <span id="hdr-active" class="badge ussr">Active: USSR</span>
+  </div>
+  <div class="controls">
+    <select id="human-side" title="Choose your mode: Play vs AI or Steam Companion" onchange="onSideChanged()">
+      <option value="US">Play as US (vs AI)</option>
+      <option value="USSR">Play as USSR (vs AI)</option>
+      <option value="STEAM_US">🎮 Steam Advisor (I'm US)</option>
+      <option value="STEAM_USSR">🎮 Steam Advisor (I'm USSR)</option>
+      <option value="NONE" selected>Watch / Both Sides</option>
+    </select>
+    <select id="opp-select" title="Choose AI model for Opponent & Advisor">
+      <option value="llm::">👑 #1 RL Champion (101.9k)</option>
+      <option value="heldout_gm">🔒 Held-Out Apex GM (v4)</option>
+      <option value="style_sankt">🎯 Sankt Ops &amp; Thailand (v4)</option>
+      <option value="style_defcon">🥷 DEFCON Ninja (v4)</option>
+      <option value="style_aggro">🎨 Blitz Tempo (v4)</option>
+      <option value="style_realign">🎨 Realign &amp; 3rd-World (v4)</option>
+      <option value="style_control">🎨 Fortress Control (v4)</option>
+    </select>
+    <label style="font-size:10.5px;color:#94a3b8;display:inline-flex;align-items:center;gap:3px;cursor:pointer;" title="Hide opponent hand in UI">
+      <input type="checkbox" id="fair-play" checked onchange="render(currentState)" /> Fair
+    </label>
+    <label style="font-size:10.5px;color:#7dd3fc;display:inline-flex;align-items:center;gap:3px;cursor:pointer;" title="Automatically evaluate board value after every action">
+      <input type="checkbox" id="auto-eval" onchange="if(this.checked) askAdvisor()" /> Auto-Val
+    </label>
+    <button class="play-btn" onclick="resetGame()">▶ New</button>
+    <button id="btn-undo" onclick="undoStep()" title="Take back / rewind last step (Ctrl+Z)" disabled>↩ Undo</button>
+    <button id="btn-redo" onclick="redoStep()" title="Redo step (Ctrl+Y)" disabled>↪</button>
+    <button class="primary" id="btn-advise" onclick="askAdvisor()" title="Evaluate current board Value + Top-6 AI recommended moves">🔍 Ask AI</button>
+    <button id="btn-step-ai" onclick="stepSelectedBot()" title="Let AI execute 1 step">Step AI</button>
+    <button id="btn-steam-toggle" onclick="toggleCompanion()" title="Toggle Steam randomness & hand injection bar" style="border-color:#f59e0b;color:#fde68a;">🎮 Steam Sync</button>
+    <button onclick="toggleSidebar()" title="Toggle right panel">◫</button>
+    <button onclick="openReplayModal()">Report</button>
+    <a class="nav-lb" href="/dashboard">🏆 LB</a>
+  </div>
+</header>
+
+<!-- Compact Steam-Style Tracks Strip -->
+<section class="tracks-ribbon">
+  <div class="track-card">
+    <div class="track-hdr"><span>Victory Points</span><strong id="vp-text">0 (Tied)</strong></div>
+    <div class="vp-bar-wrap"><div class="vp-zero"></div><div id="vp-fill" class="vp-fill"></div></div>
+    <div class="vp-ticks"><span>-20 USSR</span><span>-10</span><span>0</span><span>+10</span><span>+20 US</span></div>
+  </div>
+  <div class="track-card">
+    <div class="track-hdr"><span>DEFCON</span><strong id="defcon-text">DEFCON 5</strong></div>
+    <div class="defcon-cells" id="defcon-cells"></div>
+    <div class="def-note" id="defcon-note">All regions open</div>
+  </div>
+  <div class="track-card">
+    <div class="track-hdr"><span>Military Ops</span><strong id="milops-req">Req: 5</strong></div>
+    <div class="mil-row"><span class="mil-label" style="color:#60a5fa;">US</span><div class="mil-cells" id="mil-us"></div><span id="mil-us-txt" style="width:26px;text-align:right;font-size:9.5px;font-weight:700;">0/5</span></div>
+    <div class="mil-row"><span class="mil-label" style="color:#f87171;">USSR</span><div class="mil-cells" id="mil-ussr"></div><span id="mil-ussr-txt" style="width:26px;text-align:right;font-size:9.5px;font-weight:700;">0/5</span></div>
+  </div>
+  <div class="track-card">
+    <div class="track-hdr"><span>Space Race (0 → 8)</span><strong id="space-text">US 0 · USSR 0</strong></div>
+    <div class="space-cells" id="space-cells"></div>
+  </div>
+</section>
+
+<main id="main-grid">
+  <div class="left-col">
+    <div class="prompt-bar">
+      <div class="prompt-left">
+        <span id="prompt-text" class="prompt-text">Loading board...</span>
+        <span id="ops-badge" class="ops-pill" style="display:none;"></span>
+        <span id="active-card-chip" class="active-card-chip" style="display:none;"></span>
+      </div>
+      <div id="meta-btns" class="meta-btns"></div>
+    </div>
+
+    <!-- Live Belief-Sampled Value Function & Top AI Recommendation Strip -->
+    <div class="eval-strip" id="eval-strip">
+      <span style="color:#94a3b8;font-weight:700;white-space:nowrap;">🧠 Value:</span>
+      <span id="eval-us-pct" style="color:#60a5fa;font-weight:800;min-width:52px;">US 50%</span>
+      <div class="eval-bar-wrap" title="32x Belief-Sampled Asymmetric Critic Win Probability">
+        <div id="eval-bar-us" class="eval-bar-us" style="width:50%;"></div>
+        <div class="eval-bar-mid"></div>
+      </div>
+      <span id="eval-su-pct" style="color:#f87171;font-weight:800;min-width:56px;">USSR 50%</span>
+      <span id="eval-raw" style="color:#cbd5e1;font-family:Consolas,monospace;font-size:10.5px;">Click "🔍 Ask AI" or check Auto-Val</span>
+      <button id="eval-top-btn" class="eval-rec-btn" style="display:none;" onclick="playTopAdvice()"></button>
+    </div>
+
+    <!-- Collapsible Steam Companion Bar (Force Die Rolls, Sync Hand, Play Any Opponent Card, Edit Board) -->
+    <div class="companion-strip" id="companion-strip">
+      <div class="comp-group" title="Queue exact Steam d6 die rolls before clicking Coup, Realign (US then USSR), Space, War, or Quagmire">
+        <span style="color:#fde68a;font-weight:700;">🎲 Next d6:</span>
+        <button class="die-btn" onclick="queueDie(1)">1</button>
+        <button class="die-btn" onclick="queueDie(2)">2</button>
+        <button class="die-btn" onclick="queueDie(3)">3</button>
+        <button class="die-btn" onclick="queueDie(4)">4</button>
+        <button class="die-btn" onclick="queueDie(5)">5</button>
+        <button class="die-btn" onclick="queueDie(6)">6</button>
+        <span id="queued-rolls-txt" style="color:#38bdf8;font-weight:700;margin:0 3px;">[random]</span>
+        <button style="padding:2px 6px;font-size:10px;" onclick="clearQueuedRng()">Clear</button>
+      </div>
+      <div class="comp-group" title="Force exact random card picked by Five Year Plan, Grain Sales, or Terrorism">
+        <span style="color:#cbd5e1;font-weight:700;">🃏 Pick #:</span>
+        <input id="force-card-num" class="comp-input" type="number" min="1" max="110" placeholder="e.g. 26" style="width:62px;" />
+        <button style="padding:2px 6px;font-size:10px;" onclick="queueCardChoice()">Set</button>
+        <span id="queued-choice-txt" style="color:#c084fc;font-size:10px;"></span>
+      </div>
+      <div class="comp-group" title="Swap any unseen card into the active player's hand and play it immediately (mirrors Steam opponent's card!)">
+        <span style="color:#5eead4;font-weight:700;">🎭 Steam Card:</span>
+        <input id="unseen-card-input" class="comp-input" list="unseen-cards-dl" placeholder="# or name..." style="width:155px;" />
+        <datalist id="unseen-cards-dl"></datalist>
+        <button class="primary" style="padding:2px 8px;font-size:10.5px;" onclick="playUnseenSteamCard()">Play</button>
+      </div>
+      <button style="border-color:#38bdf8;color:#7dd3fc;" onclick="openHandSyncModal()">✋ Sync Hand</button>
+      <button style="border-color:#a855f7;color:#d8b4fe;" onclick="openEditBoardModal()">✏ Edit Board</button>
+    </div>
+
+    <div id="bot-banner" class="bot-banner">
+      <div id="bot-banner-txt"></div>
+      <button style="padding:2px 7px;font-size:10px;" onclick="document.getElementById('bot-banner').classList.remove('show')">✕</button>
+    </div>
+
+    <div class="map-wrap" id="map-wrap">
+      <div class="map-toolbar">
+        <button class="cam-btn active" data-cam="world" onclick="setCamera('world', this)">World</button>
+        <button class="cam-btn" data-cam="europe" onclick="setCamera('europe', this)">Europe</button>
+        <button class="cam-btn" data-cam="me" onclick="setCamera('me', this)">Mid East</button>
+        <button class="cam-btn" data-cam="asia" onclick="setCamera('asia', this)">Asia</button>
+        <button class="cam-btn" data-cam="africa" onclick="setCamera('africa', this)">Africa</button>
+        <button class="cam-btn" data-cam="americas" onclick="setCamera('americas', this)">Americas</button>
+        <span style="color:#334155;">|</span>
+        <button class="cam-btn" onclick="zoomBy(1.22)">+</button>
+        <button class="cam-btn" onclick="zoomBy(1/1.22)">−</button>
+      </div>
+      <div class="map-legend">
+        <span><span class="leg-dot" style="background:#6d28d9;border:1px solid #c084fc;"></span>Battleground ★</span>
+        <span><span class="leg-dot" style="background:#2563eb;"></span>US Control</span>
+        <span><span class="leg-dot" style="background:#dc2626;"></span>USSR Control</span>
+        <span><span class="leg-dot" style="background:transparent;border:2px solid #22d3ee;"></span>Legal Click</span>
+        <span>Scroll = Zoom · Drag = Pan · Hover = Adjacency</span>
+      </div>
+      <div id="tooltip"></div>
+      <svg id="board-svg" viewBox="0 0 1800 980" preserveAspectRatio="xMidYMid meet"></svg>
+    </div>
+
+    <div class="hand-tray">
+      <div class="hand-header">
+        <span id="hand-title">Active Hand</span>
+        <span id="hand-hint" style="color:#38bdf8;">Click any glowing cyan card or map country to play</span>
+      </div>
+      <div class="hand-body">
+        <div id="cards-row" class="cards-row"></div>
+        <div id="china-slot" class="china-slot"></div>
+      </div>
+    </div>
+  </div>
+
+  <aside class="sidebar">
+    <div class="tabs">
+      <button class="tab-btn active" onclick="switchTab('regions', this)">Scoreboard</button>
+      <button class="tab-btn" onclick="switchTab('cards', this)">Deck &amp; Cards</button>
+      <button class="tab-btn" onclick="switchTab('rl', this)">Log &amp; AI</button>
+    </div>
+
+    <div id="tab-regions" class="tab-content active">
+      <div class="section">
+        <h3>Live Region Scoring <span style="font-weight:400;text-transform:none;">(if scored now)</span></h3>
+        <table>
+          <thead><tr><th>Region</th><th>US (BG)</th><th>USSR (BG)</th><th>Tier</th><th>VP</th></tr></thead>
+          <tbody id="regions-tbody"></tbody>
+        </table>
+      </div>
+      <div class="section">
+        <h3>Active Persistent Effects <span id="eff-count">0</span></h3>
+        <div id="effects-list" class="pill-list"></div>
+      </div>
+      <div class="section">
+        <h3>Match Telemetry</h3>
+        <div class="kv-grid">
+          <div class="kv"><span>Legal Moves</span><strong id="vec-legal">-</strong></div>
+          <div class="kv"><span>Draw Pile</span><strong id="mini-draw">-</strong></div>
+          <div class="kv"><span>Reshuffles</span><strong id="mini-reshuf">0</strong></div>
+        </div>
+      </div>
+    </div>
+
+    <div id="tab-cards" class="tab-content">
+      <div class="section">
+        <h3>Deck &amp; Reshuffle Cycle <span id="dk-total">110/110</span></h3>
+        <div class="kv-grid">
+          <div class="kv"><span>Draw</span><strong id="dk-draw">-</strong></div>
+          <div class="kv"><span>Discard</span><strong id="dk-disc">-</strong></div>
+          <div class="kv"><span>Removed*</span><strong id="dk-rem">-</strong></div>
+          <div class="kv"><span>Future</span><strong id="dk-future">-</strong></div>
+          <div class="kv"><span>Reshuf</span><strong id="dk-reshuf">0</strong></div>
+          <div class="kv"><span>Since</span><strong id="dk-since">0t</strong></div>
+        </div>
+      </div>
+      <div class="section" style="flex:1;display:flex;flex-direction:column;">
+        <h3>Card Zone Browser</h3>
+        <div class="subtabs">
+          <div class="subtab active" onclick="switchCardZone('played', this)">Played</div>
+          <div class="subtab" onclick="switchCardZone('discard', this)">Discard</div>
+          <div class="subtab" onclick="switchCardZone('removed', this)">Removed*</div>
+        </div>
+        <div id="card-zone-list" style="overflow-y:auto;max-height:380px;"></div>
+      </div>
+    </div>
+
+    <div id="tab-rl" class="tab-content">
+      <div class="section">
+        <h3>Chronological Event Log</h3>
+        <div id="event-log" class="log-list"></div>
+      </div>
+      <div class="section">
+        <h3>AI Policy Inspector</h3>
+        <div id="bot-inspector" style="font-size:10.5px;color:#8fa1bf;">Make a move or click "Step AI" to inspect legal action probabilities, Critic value estimate, and opponent hand beliefs.</div>
+      </div>
+    </div>
+  </aside>
+</main>
+
+<!-- Hand Sync Modal (Pick exact dealt Steam cards) -->
+<div id="hand-sync-modal" class="modal-bg">
+  <div class="modal-box">
+    <div style="padding:10px 14px;background:#0b1120;border-bottom:1px solid #243350;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+      <strong>✋ Sync Exact Dealt Hand from Steam</strong>
+      <div style="display:flex;gap:6px;align-items:center;">
+        <select id="hs-side" onchange="onHsSideChange()">
+          <option value="US">Sync US Hand</option>
+          <option value="USSR">Sync USSR Hand</option>
+        </select>
+        <input id="hs-filter" class="comp-input" placeholder="Filter card name or #..." oninput="refreshHandSyncList()" style="width:165px;" />
+        <span id="hs-count" style="color:#fde68a;font-weight:800;font-size:11.5px;">0 selected</span>
+      </div>
+    </div>
+    <div id="hs-grid" class="hand-picker-grid"></div>
+    <div style="padding:9px 14px;background:#0b1120;border-top:1px solid #243350;display:flex;justify-content:space-between;align-items:center;">
+      <button onclick="hsSelected.clear();refreshHandSyncList();">Clear All</button>
+      <div style="display:flex;gap:8px;">
+        <button class="play-btn" onclick="applyHandSync()">Apply Exact Hand</button>
+        <button onclick="document.getElementById('hand-sync-modal').style.display='none'">Cancel</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- Emergency Board Editor Modal -->
+<div id="edit-board-modal" class="modal-bg">
+  <div class="modal-box" style="width:min(540px,92vw);">
+    <div style="padding:10px 14px;background:#0b1120;border-bottom:1px solid #243350;display:flex;justify-content:space-between;align-items:center;">
+      <strong>✏ Manual Board State Editor (Steam Sync Override)</strong>
+      <button onclick="document.getElementById('edit-board-modal').style.display='none'">Close</button>
+    </div>
+    <div style="padding:14px;display:grid;grid-template-columns:1fr 1fr;gap:10px;font-size:11.5px;">
+      <label>VP (-20..+20): <input id="ed-vp" type="number" min="-20" max="20" class="comp-input" style="width:72px;float:right;" /></label>
+      <label>DEFCON (1..5): <input id="ed-defcon" type="number" min="1" max="5" class="comp-input" style="width:72px;float:right;" /></label>
+      <label>US MilOps (0..5): <input id="ed-mil-us" type="number" min="0" max="5" class="comp-input" style="width:72px;float:right;" /></label>
+      <label>USSR MilOps (0..5): <input id="ed-mil-su" type="number" min="0" max="5" class="comp-input" style="width:72px;float:right;" /></label>
+      <label>US Space (0..8): <input id="ed-sp-us" type="number" min="0" max="8" class="comp-input" style="width:72px;float:right;" /></label>
+      <label>USSR Space (0..8): <input id="ed-sp-su" type="number" min="0" max="8" class="comp-input" style="width:72px;float:right;" /></label>
+      <label>China Owner: <select id="ed-china-owner" style="float:right;"><option value="US">US</option><option value="USSR">USSR</option></select></label>
+      <label>China Face Up: <input id="ed-china-up" type="checkbox" style="float:right;margin-top:3px;" /></label>
+      <div style="grid-column:1 / -1;border-top:1px solid #243350;padding-top:10px;display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+        <span style="font-weight:700;color:#7dd3fc;">Country Influence:</span>
+        <select id="ed-country" onchange="onEditCountrySelect()"></select>
+        <span>US:</span><input id="ed-c-us" type="number" min="0" max="20" class="comp-input" style="width:54px;" />
+        <span>USSR:</span><input id="ed-c-su" type="number" min="0" max="20" class="comp-input" style="width:54px;" />
+      </div>
+    </div>
+    <div style="padding:9px 14px;background:#0b1120;border-top:1px solid #243350;display:flex;justify-content:flex-end;gap:8px;">
+      <button class="play-btn" onclick="applyEditBoard()">Apply Changes</button>
+    </div>
+  </div>
+</div>
+
+<!-- Match Report Modal -->
+<div id="replay-modal" style="display:none;position:fixed;inset:0;background:rgba(5,8,15,0.82);z-index:100;align-items:center;justify-content:center;">
+  <div style="width:min(920px,92vw);max-height:85vh;background:#121929;border:1px solid #38bdf8;border-radius:10px;display:flex;flex-direction:column;overflow:hidden;">
+    <div style="padding:10px 14px;background:#0e1422;border-bottom:1px solid #273552;display:flex;justify-content:space-between;align-items:center;">
+      <strong>Twilight Struggle Turn-by-Turn Match Report (Markdown)</strong>
+      <div style="display:flex;gap:8px;">
+        <button class="primary" onclick="copyReplay()">Copy Markdown</button>
+        <button onclick="document.getElementById('replay-modal').style.display='none'">Close</button>
+      </div>
+    </div>
+    <pre id="replay-pre" style="padding:14px;overflow:auto;font-size:11.5px;line-height:1.45;color:#dce7f8;white-space:pre-wrap;font-family:Consolas,monospace;user-select:text;"></pre>
+  </div>
+</div>
+
+<script>
+// Mathematically verified ZERO-OVERLAP 1800x980 GMT / Steam Twilight Struggle layout
+const MAP_W = 1800, MAP_H = 980;
+const BOX_W = 92, BOX_H = 44;
+
+const BOARD_COORDS = {
+  "__USA__": [135, 290],
+  "__USSR__": [1330, 120],
+  // Europe (21)
+  "Canada": [135, 130], "UK": [525, 165], "Norway": [685, 65], "Sweden": [800, 65],
+  "Finland": [920, 65], "Denmark": [735, 125], "Benelux": [600, 225], "West Germany": [715, 200],
+  "East Germany": [835, 175], "Poland": [960, 155], "France": [570, 295], "Spain/Portugal": [475, 360],
+  "Austria": [765, 265], "Czechoslovakia": [895, 235], "Hungary": [915, 295], "Romania": [1045, 255],
+  "Italy": [715, 345], "Yugoslavia": [855, 355], "Bulgaria": [1025, 325], "Greece": [910, 415], "Turkey": [1065, 395],
+  // Middle East (10)
+  "Libya": [685, 495], "Egypt": [805, 515], "Lebanon": [945, 480], "Syria": [1055, 465],
+  "Israel": [925, 540], "Jordan": [1035, 535], "Iraq": [1160, 505], "Iran": [1265, 460],
+  "Saudi Arabia": [1125, 600], "Gulf States": [1235, 575],
+  // Asia (15)
+  "Afghanistan": [1320, 385], "Pakistan": [1365, 460], "India": [1400, 540], "Burma": [1485, 595],
+  "Laos/Cambodia": [1555, 535], "Thailand": [1495, 665], "Vietnam": [1615, 615], "Malaysia": [1515, 745],
+  "Indonesia": [1570, 830], "Australia": [1685, 905], "Philippines": [1690, 690], "Taiwan": [1675, 540],
+  "North Korea": [1555, 350], "South Korea": [1610, 420], "Japan": [1720, 430],
+  // Africa (18)
+  "Morocco": [485, 455], "Algeria": [585, 455], "Tunisia": [685, 435], "West African States": [475, 565],
+  "Saharan States": [600, 565], "Ivory Coast": [530, 645], "Nigeria": [640, 640], "Cameroon": [675, 710],
+  "Zaire": [785, 745], "Angola": [715, 825], "South Africa": [795, 920], "Botswana": [835, 855],
+  "Zimbabwe": [915, 795], "SE African States": [990, 735], "Kenya": [965, 665], "Somalia": [1065, 670],
+  "Ethiopia": [945, 605], "Sudan": [835, 590],
+  // Central America (10)
+  "Mexico": [100, 445], "Guatemala": [105, 515], "El Salvador": [100, 580], "Honduras": [210, 535],
+  "Nicaragua": [215, 600], "Costa Rica": [180, 665], "Panama": [285, 670], "Cuba": [240, 430],
+  "Haiti": [345, 440], "Dominican Rep.": [385, 505],
+  // South America (10)
+  "Colombia": [310, 735], "Venezuela": [425, 715], "Ecuador": [255, 795], "Peru": [280, 860],
+  "Bolivia": [390, 835], "Brazil": [495, 785], "Paraguay": [435, 890], "Uruguay": [545, 895],
+  "Chile": [315, 935], "Argentina": [435, 948],
+};
+
+// Crisp clean display names (never awkwardly mid-word truncated!)
+const SHORT_NAME = {
+  "West Germany": "W. Germany", "East Germany": "E. Germany", "Czechoslovakia": "Czech.",
+  "Spain/Portugal": "Spain/Port.", "Laos/Cambodia": "Laos/Camb.", "Saudi Arabia": "Saudi Arabia",
+  "West African States": "W. Africa", "Saharan States": "Saharan St.", "SE African States": "SE Africa",
+  "Dominican Rep.": "Dom. Rep.", "North Korea": "N. Korea", "South Korea": "S. Korea",
+  "South Africa": "S. Africa", "Gulf States": "Gulf States", "Ivory Coast": "Ivory Coast",
+};
+
+// Authentic GMT / Steam region header colors
+const REG_HEADER = {
+  EUROPE: "#3b4c7a",
+  MIDDLE_EAST: "#7c5a2b",
+  ASIA: "#855824",
+  AFRICA: "#5a6328",
+  CENTRAL_AMERICA: "#1f6a6c",
+  SOUTH_AMERICA: "#2f6b3c",
+};
+
+const SEA_EDGES = new Set([
+  "Canada||UK", "France||Algeria", "Spain/Portugal||Morocco", "Italy||Greece",
+  "Nicaragua||Cuba", "Cuba||Haiti", "Malaysia||Indonesia", "Malaysia||Australia",
+  "Indonesia||Philippines", "Philippines||Japan", "Japan||Taiwan", "Japan||South Korea", "Taiwan||South Korea",
+]);
+
+// Camera presets [viewX, viewY, viewW, viewH]
+const CAMERAS = {
+  world:    [0, 0, 1800, 980],
+  europe:   [410, 15, 730, 445],
+  me:       [615, 395, 730, 275],
+  asia:     [1245, 295, 555, 665],
+  africa:   [415, 395, 720, 575],
+  americas: [25, 210, 595, 770],
+};
+
+let cam = { x: 0, y: 0, w: MAP_W, h: MAP_H };
+let currentState = null;
+let prevInfluenceMap = null;
+let changedCountries = new Set();
+let activeCardZone = 'played';
+let isBotBusy = false;
+let ckptsPopulated = false;
+let lastAdvice = null;
+let queuedRollsLocal = [];
+let queuedChoicesLocal = [];
+let hsSelected = new Set();
+
+function toggleCompanion() {
+  document.getElementById('companion-strip').classList.toggle('open');
+}
+
+// Keyboard shortcuts: Ctrl+Z = Undo, Ctrl+Y = Redo
+window.addEventListener('keydown', (e) => {
+  if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT') return;
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') { e.preventDefault(); undoStep(); }
+  else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y') { e.preventDefault(); redoStep(); }
+});
+
+async function undoStep() {
+  if (isBotBusy) return;
+  const res = await fetch('/api/undo', { method: 'POST' });
+  if (!res.ok) return;
+  currentState = await res.json();
+  changedCountries = new Set();
+  prevInfluenceMap = snapshotInfluence(currentState);
+  render(currentState);
+  if (document.getElementById('auto-eval').checked) await askAdvisor();
+}
+
+async function redoStep() {
+  if (isBotBusy) return;
+  const res = await fetch('/api/redo', { method: 'POST' });
+  if (!res.ok) return;
+  currentState = await res.json();
+  changedCountries = new Set();
+  prevInfluenceMap = snapshotInfluence(currentState);
+  render(currentState);
+  if (document.getElementById('auto-eval').checked) await askAdvisor();
+}
+
+async function syncRngToServer() {
+  const res = await fetch('/api/companion/set_rng', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({ forced_rolls: queuedRollsLocal, forced_choice_card_nums: queuedChoicesLocal })
+  });
+  if (res.ok) {
+    currentState = await res.json();
+    render(currentState);
+  }
+}
+
+async function queueDie(d) {
+  queuedRollsLocal.push(d);
+  await syncRngToServer();
+}
+
+async function queueCardChoice() {
+  const inp = document.getElementById('force-card-num');
+  const val = parseInt(inp.value, 10);
+  if (!val || val < 1 || val > 110) return;
+  queuedChoicesLocal = [val];
+  inp.value = '';
+  await syncRngToServer();
+}
+
+async function clearQueuedRng() {
+  queuedRollsLocal = [];
+  queuedChoicesLocal = [];
+  await syncRngToServer();
+}
+
+async function playUnseenSteamCard() {
+  if (!currentState || isBotBusy) return;
+  const raw = document.getElementById('unseen-card-input').value.trim();
+  const m = raw.match(/#?(\d+)/);
+  if (!m) { alert('Pick or type a card number like #30 Decolonization'); return; }
+  const cardNum = parseInt(m[1], 10);
+  const side = currentState.active_player;
+  const before = snapshotInfluence(currentState);
+  const res = await fetch('/api/companion/play_unseen', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({ side, card_num: cardNum })
+  });
+  if (!res.ok) {
+    const err = await res.json();
+    alert('Cannot play card #' + cardNum + ': ' + err.detail);
+    return;
+  }
+  document.getElementById('unseen-card-input').value = '';
+  currentState = await res.json();
+  changedCountries = computeChanged(before, currentState);
+  prevInfluenceMap = snapshotInfluence(currentState);
+  render(currentState);
+  if (document.getElementById('auto-eval').checked) await askAdvisor();
+}
+
+function openHandSyncModal() {
+  if (!currentState) return;
+  const mode = document.getElementById('human-side').value;
+  const defSide = (mode === 'USSR' || mode === 'STEAM_USSR') ? 'USSR' : (mode === 'US' || mode === 'STEAM_US' ? 'US' : currentState.active_player);
+  document.getElementById('hs-side').value = defSide;
+  hsSelected = new Set((currentState.hands[defSide] || []).map(c => c.card_num));
+  document.getElementById('hs-filter').value = '';
+  refreshHandSyncList();
+  document.getElementById('hand-sync-modal').style.display = 'flex';
+}
+
+function onHsSideChange() {
+  if (!currentState) return;
+  const side = document.getElementById('hs-side').value;
+  hsSelected = new Set((currentState.hands[side] || []).map(c => c.card_num));
+  refreshHandSyncList();
+}
+
+function refreshHandSyncList() {
+  if (!currentState) return;
+  const side = document.getElementById('hs-side').value;
+  const flt = document.getElementById('hs-filter').value.trim().toLowerCase();
+  const pool = (currentState.companion && currentState.companion.unseen_cards) ? currentState.companion.unseen_cards : [];
+  // Include discard too just in case user wants to pull a card cleanly
+  const allMap = new Map();
+  for (const c of [...pool, ...(currentState.deck.discard_cards || [])]) {
+    if (c.card_num !== 6) allMap.set(c.card_num, c); // exclude China Card (#6)
+  }
+  const items = [...allMap.values()].sort((a, b) => a.card_num - b.card_num).filter(c =>
+    !flt || String(c.card_num).includes(flt) || c.name.toLowerCase().includes(flt)
+  );
+  document.getElementById('hs-count').textContent = `${hsSelected.size} selected (${side})`;
+  document.getElementById('hs-grid').innerHTML = items.map(c => {
+    const sel = hsSelected.has(c.card_num);
+    const col = c.side === 'US' ? '#60a5fa' : (c.side === 'USSR' ? '#f87171' : '#fbbf24');
+    return `<div class="hp-item ${sel ? 'sel' : ''}" onclick="toggleHsCard(${c.card_num})">
+      <input type="checkbox" ${sel ? 'checked' : ''} style="pointer-events:none;" />
+      <span style="color:${col};font-weight:800;min-width:28px;">#${c.card_num}</span>
+      <span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(c.name)}</span>
+      <span style="color:#fde047;font-weight:700;">${c.is_scoring ? 'VP' : c.ops + '★'}</span>
+    </div>`;
+  }).join('');
+}
+
+function toggleHsCard(num) {
+  if (hsSelected.has(num)) hsSelected.delete(num);
+  else hsSelected.add(num);
+  refreshHandSyncList();
+}
+
+async function applyHandSync() {
+  const side = document.getElementById('hs-side').value;
+  const res = await fetch('/api/companion/sync_hand', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({ side, card_nums: [...hsSelected] })
+  });
+  if (!res.ok) {
+    const err = await res.json();
+    alert('Sync error: ' + err.detail);
+    return;
+  }
+  currentState = await res.json();
+  document.getElementById('hand-sync-modal').style.display = 'none';
+  render(currentState);
+  if (document.getElementById('auto-eval').checked) await askAdvisor();
+}
+
+function openEditBoardModal() {
+  if (!currentState) return;
+  document.getElementById('ed-vp').value = currentState.vp;
+  document.getElementById('ed-defcon').value = currentState.defcon;
+  document.getElementById('ed-mil-us').value = currentState.milops.US;
+  document.getElementById('ed-mil-su').value = currentState.milops.USSR;
+  document.getElementById('ed-sp-us').value = currentState.space_race.US;
+  document.getElementById('ed-sp-su').value = currentState.space_race.USSR;
+  document.getElementById('ed-china-owner').value = currentState.china_card.owner;
+  document.getElementById('ed-china-up').checked = currentState.china_card.face_up;
+  const sel = document.getElementById('ed-country');
+  sel.innerHTML = '<option value="">— No country change —</option>' +
+    [...currentState.countries].sort((a, b) => a.name.localeCompare(b.name))
+      .map(c => `<option value="${c.idx}">${esc(c.name)} (US ${c.us_inf} / SU ${c.ussr_inf})</option>`).join('');
+  document.getElementById('ed-c-us').value = '';
+  document.getElementById('ed-c-su').value = '';
+  document.getElementById('edit-board-modal').style.display = 'flex';
+}
+
+function onEditCountrySelect() {
+  const idxStr = document.getElementById('ed-country').value;
+  if (idxStr === '' || !currentState) return;
+  const c = currentState.countries.find(x => x.idx === parseInt(idxStr, 10));
+  if (c) {
+    document.getElementById('ed-c-us').value = c.us_inf;
+    document.getElementById('ed-c-su').value = c.ussr_inf;
+  }
+}
+
+async function applyEditBoard() {
+  const payload = {
+    vp: parseInt(document.getElementById('ed-vp').value, 10),
+    defcon: parseInt(document.getElementById('ed-defcon').value, 10),
+    milops_us: parseInt(document.getElementById('ed-mil-us').value, 10),
+    milops_ussr: parseInt(document.getElementById('ed-mil-su').value, 10),
+    space_us: parseInt(document.getElementById('ed-sp-us').value, 10),
+    space_ussr: parseInt(document.getElementById('ed-sp-su').value, 10),
+    china_owner: document.getElementById('ed-china-owner').value,
+    china_face_up: document.getElementById('ed-china-up').checked,
+  };
+  const cStr = document.getElementById('ed-country').value;
+  if (cStr !== '') {
+    payload.country_idx = parseInt(cStr, 10);
+    payload.us_inf = parseInt(document.getElementById('ed-c-us').value || '0', 10);
+    payload.ussr_inf = parseInt(document.getElementById('ed-c-su').value || '0', 10);
+  }
+  const res = await fetch('/api/companion/edit_state', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify(payload)
+  });
+  if (res.ok) {
+    currentState = await res.json();
+    document.getElementById('edit-board-modal').style.display = 'none';
+    render(currentState);
+    if (document.getElementById('auto-eval').checked) await askAdvisor();
+  }
+}
+
+async function askAdvisor() {
+  if (!currentState) return;
+  const btn = document.getElementById('btn-advise');
+  btn.disabled = true; btn.textContent = 'Eval...';
+  try {
+    const opp = parseOpponent();
+    const ckpt = opp.bot_type === 'llm' ? opp.checkpoint : null;
+    const mode = document.getElementById('human-side').value;
+    let observer = currentState.active_player;
+    if (mode === 'STEAM_US' || mode === 'US') observer = 'US';
+    else if (mode === 'STEAM_USSR' || mode === 'USSR') observer = 'USSR';
+    const res = await fetch('/api/advise', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ checkpoint: ckpt, observer, samples: 32 })
+    });
+    if (!res.ok) return;
+    lastAdvice = await res.json();
+    renderAdvice(lastAdvice);
+  } finally {
+    btn.disabled = false; btn.textContent = '🔍 Ask AI';
+  }
+}
+
+function renderAdvice(adv) {
+  if (!adv) return;
+  const usP = adv.us_win_prob;
+  const suP = (100 - usP).toFixed(1);
+  document.getElementById('eval-us-pct').textContent = `US ${usP.toFixed(1)}%`;
+  document.getElementById('eval-su-pct').textContent = `USSR ${suP}%`;
+  document.getElementById('eval-bar-us').style.width = `${Math.max(2, Math.min(98, usP))}%`;
+  const vSign = adv.value_us >= 0 ? '+' : '';
+  document.getElementById('eval-raw').textContent =
+    `V(US)=${vSign}${adv.value_us.toFixed(2)} ±${adv.value_std.toFixed(2)} · ${adv.bot}`;
+  const topBtn = document.getElementById('eval-top-btn');
+  if (adv.top_candidates && adv.top_candidates.length > 0) {
+    const best = adv.top_candidates[0];
+    topBtn.style.display = 'inline-block';
+    topBtn.textContent = `▶ Best: ${best.label} (${(best.prob * 100).toFixed(0)}%)`;
+  } else {
+    topBtn.style.display = 'none';
+  }
+  renderBotInfo({
+    bot: `Advisor [${adv.bot}] (${adv.observer} POV)`,
+    chosen_action: adv.top_candidates && adv.top_candidates[0] ? adv.top_candidates[0].label : '—',
+    value_estimate: adv.value_perspective,
+    top_candidates: adv.top_candidates || [],
+    top_beliefs: adv.top_beliefs || [],
+  });
+}
+
+async function playTopAdvice() {
+  if (lastAdvice && lastAdvice.top_candidates && lastAdvice.top_candidates.length > 0) {
+    await takeAction(lastAdvice.top_candidates[0].action_id);
+  }
+}
+
+const SPACE_LABELS = [
+  "0: Start",
+  "1: Earth Sat (2+ Ops, 1-3, +2/1 VP)",
+  "2: Animal (2+ Ops, 1-4, 2 Space/Turn)",
+  "3: Man in Space (2+ Ops, 1-3, +2 VP)",
+  "4: Earth Orbit (2+ Ops, 1-4, See Opp HL)",
+  "5: Lunar Orbit (3+ Ops, 1-3, +3/1 VP)",
+  "6: Moon Landing (3+ Ops, 1-4, Discard Held)",
+  "7: Shuttle (3+ Ops, 1-3, +4/2 VP)",
+  "8: Station (4 Ops, 1-2, +2 VP & AR8)"
+];
+const TIER_NAMES = ["—", "Pres", "Dom", "CTRL"];
+
+function applyCamera() {
+  const svg = document.getElementById('board-svg');
+  if (svg) svg.setAttribute('viewBox', `${cam.x.toFixed(1)} ${cam.y.toFixed(1)} ${cam.w.toFixed(1)} ${cam.h.toFixed(1)}`);
+}
+
+function setCamera(name, btn) {
+  const c = CAMERAS[name] || CAMERAS.world;
+  cam = { x: c[0], y: c[1], w: c[2], h: c[3] };
+  applyCamera();
+  document.querySelectorAll('.cam-btn[data-cam]').forEach(b => b.classList.toggle('active', b.dataset.cam === name));
+}
+
+function zoomBy(factor, cxFrac = 0.5, cyFrac = 0.5) {
+  const newW = Math.max(420, Math.min(MAP_W, cam.w / factor));
+  const newH = newW * (MAP_H / MAP_W);
+  const pivotX = cam.x + cam.w * cxFrac;
+  const pivotY = cam.y + cam.h * cyFrac;
+  cam.x = Math.max(-60, Math.min(MAP_W - newW + 60, pivotX - newW * cxFrac));
+  cam.y = Math.max(-40, Math.min(MAP_H - newH + 40, pivotY - newH * cyFrac));
+  cam.w = newW; cam.h = newH;
+  applyCamera();
+}
+
+// Smooth Pan & Wheel Zoom on Map
+(function initMapPanZoom() {
+  const wrap = document.getElementById('map-wrap');
+  let dragging = false, sx = 0, sy = 0, ox = 0, oy = 0, moved = false;
+  wrap.addEventListener('wheel', (e) => {
+    e.preventDefault();
+    const rect = wrap.getBoundingClientRect();
+    const fx = (e.clientX - rect.left) / rect.width;
+    const fy = (e.clientY - rect.top) / rect.height;
+    zoomBy(e.deltaY < 0 ? 1.18 : 1 / 1.18, fx, fy);
+  }, { passive: false });
+  wrap.addEventListener('mousedown', (e) => {
+    if (e.target.closest('.map-toolbar')) return;
+    dragging = true; moved = false; sx = e.clientX; sy = e.clientY; ox = cam.x; oy = cam.y;
+    wrap.classList.add('dragging');
+  });
+  window.addEventListener('mousemove', (e) => {
+    if (!dragging) return;
+    const dx = e.clientX - sx, dy = e.clientY - sy;
+    if (Math.abs(dx) > 3 || Math.abs(dy) > 3) moved = true;
+    const rect = wrap.getBoundingClientRect();
+    cam.x = Math.max(-80, Math.min(MAP_W - cam.w + 80, ox - (dx / rect.width) * cam.w));
+    cam.y = Math.max(-60, Math.min(MAP_H - cam.h + 60, oy - (dy / rect.height) * cam.h));
+    applyCamera();
+  });
+  window.addEventListener('mouseup', () => {
+    dragging = false; wrap.classList.remove('dragging');
+  });
+  wrap.addEventListener('dblclick', (e) => {
+    if (!e.target.closest('.country-node')) setCamera('world');
+  });
+})();
+
+function toggleSidebar() {
+  document.getElementById('main-grid').classList.toggle('wide-map');
+}
+
+function switchTab(name, btn) {
+  document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+  document.querySelectorAll('.tab-content').forEach(c => c.classList.remove('active'));
+  btn.classList.add('active');
+  document.getElementById('tab-' + name).classList.add('active');
+}
+
+function switchCardZone(zone, el) {
+  activeCardZone = zone;
+  document.querySelectorAll('.subtab').forEach(s => s.classList.remove('active'));
+  el.classList.add('active');
+  if (currentState) renderCardZone(currentState);
+}
+
+function parseOpponent() {
+  const val = document.getElementById('opp-select').value;
+  if (val.startsWith('llm::')) {
+    const ckpt = val.slice(5);
+    return { bot_type: 'llm', checkpoint: ckpt || null };
+  }
+  return { bot_type: val, checkpoint: null };
+}
+
+function snapshotInfluence(st) {
+  const m = {};
+  for (const c of (st.countries || [])) m[c.idx] = `${c.us_inf}:${c.ussr_inf}`;
+  return m;
+}
+
+function computeChanged(prevMap, nextSt) {
+  const ch = new Set();
+  if (!prevMap) return ch;
+  for (const c of (nextSt.countries || [])) {
+    if (prevMap[c.idx] !== `${c.us_inf}:${c.ussr_inf}`) ch.add(c.idx);
+  }
+  return ch;
+}
+
+async function fetchState() {
+  const res = await fetch('/api/state');
+  currentState = await res.json();
+  prevInfluenceMap = snapshotInfluence(currentState);
+  render(currentState);
+}
+
+async function onSideChanged() {
+  const mode = document.getElementById('human-side').value;
+  if (mode === 'STEAM_US' || mode === 'STEAM_USSR') {
+    document.getElementById('companion-strip').classList.add('open');
+    document.getElementById('auto-eval').checked = true;
+  }
+  render(currentState);
+  await maybeAutoBotTurn();
+  if (document.getElementById('auto-eval').checked) await askAdvisor();
+}
+
+async function takeAction(actionId) {
+  if (isBotBusy) return;
+  const before = snapshotInfluence(currentState);
+  const res = await fetch('/api/step', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({action_id: actionId})
+  });
+  if (!res.ok) {
+    const err = await res.json();
+    alert('Action error: ' + err.detail);
+    return;
+  }
+  currentState = await res.json();
+  changedCountries = computeChanged(before, currentState);
+  prevInfluenceMap = snapshotInfluence(currentState);
+  render(currentState);
+  await maybeAutoBotTurn();
+  if (document.getElementById('auto-eval').checked) await askAdvisor();
+}
+
+async function maybeAutoBotTurn() {
+  const humanSide = document.getElementById('human-side').value;
+  if (!currentState || currentState.game_over || (humanSide !== 'US' && humanSide !== 'USSR') || isBotBusy) return;
+  const botSide = humanSide === 'US' ? 'USSR' : 'US';
+  if (currentState.active_player !== botSide) return;
+
+  isBotBusy = true;
+  const stepBtn = document.getElementById('btn-step-ai');
+  stepBtn.disabled = true; stepBtn.textContent = 'AI Thinking...';
+  const before = snapshotInfluence(currentState);
+  try {
+    const opp = parseOpponent();
+    const res = await fetch('/api/bot_play_turn', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({bot_side: botSide, bot_type: opp.bot_type, checkpoint: opp.checkpoint, greedy: true, max_steps: 45})
+    });
+    const data = await res.json();
+    currentState = data.state;
+    changedCountries = computeChanged(before, currentState);
+    prevInfluenceMap = snapshotInfluence(currentState);
+    if (data.bot_log_delta && data.bot_log_delta.length > 0) {
+      const summary = data.bot_log_delta.slice(-3).join('  ·  ');
+      document.getElementById('bot-banner-txt').innerHTML = `<strong>🤖 ${botSide} AI:</strong> ${esc(summary)}`;
+      document.getElementById('bot-banner').classList.add('show');
+    }
+    render(currentState);
+    if (data.bot_info) renderBotInfo(data.bot_info);
+  } finally {
+    isBotBusy = false;
+    stepBtn.disabled = false; stepBtn.textContent = 'Step AI';
+  }
+  // If opponent still needs another consecutive step (e.g. >45 atomic steps), continue cleanly
+  if (currentState && !currentState.game_over && currentState.active_player === botSide) {
+    await maybeAutoBotTurn();
+  }
+}
+
+async function stepSelectedBot() {
+  if (isBotBusy) return;
+  isBotBusy = true;
+  const stepBtn = document.getElementById('btn-step-ai');
+  stepBtn.disabled = true; stepBtn.textContent = 'Thinking...';
+  const before = snapshotInfluence(currentState);
+  try {
+    const opp = parseOpponent();
+    const res = await fetch('/api/bot_step', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({bot_type: opp.bot_type, checkpoint: opp.checkpoint, greedy: true})
+    });
+    const data = await res.json();
+    currentState = data.state;
+    changedCountries = computeChanged(before, currentState);
+    prevInfluenceMap = snapshotInfluence(currentState);
+    render(currentState);
+    if (data.bot_info) renderBotInfo(data.bot_info);
+  } finally {
+    isBotBusy = false;
+    stepBtn.disabled = false; stepBtn.textContent = 'Step AI';
+  }
+}
+
+async function resetGame() {
+  changedCountries = new Set();
+  document.getElementById('bot-banner').classList.remove('show');
+  const seed = Math.floor(Math.random() * 100000);
+  const res = await fetch('/api/reset', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({seed: seed, us_handicap: 2})
+  });
+  currentState = await res.json();
+  prevInfluenceMap = snapshotInfluence(currentState);
+  render(currentState);
+  await maybeAutoBotTurn();
+}
+
+function esc(s) { return String(s ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
+
+function renderBotInfo(info) {
+  const el = document.getElementById('bot-inspector');
+  let html = `<div style="margin-bottom:6px;color:#e6edf7;">
+    <strong>${esc(info.bot)}</strong> · Value: <strong>${info.value_estimate.toFixed(3)}</strong><br/>
+    Chosen: <span style="color:#22d3ee;font-weight:700;">${esc(info.chosen_action)}</span>
+  </div>`;
+  html += `<div style="font-size:9.5px;color:#8fa2c2;margin-bottom:3px;text-transform:uppercase;">Top-5 Legal Actions</div>`;
+  for (const c of info.top_candidates) {
+    const pct = (c.prob * 100).toFixed(1);
+    const playBtn = c.action_id !== undefined
+      ? `<button style="padding:1px 6px;font-size:9.5px;margin-left:5px;" onclick="takeAction(${c.action_id})">▶</button>` : '';
+    html += `<div class="prob-row"><span>${esc(c.label)}</span><span>${pct}%${playBtn}</span></div>
+             <div class="prob-bar-bg"><div class="prob-bar-fill" style="width:${pct}%"></div></div>`;
+  }
+  if (info.top_beliefs && info.top_beliefs.length > 0) {
+    html += `<div style="font-size:9.5px;color:#c084fc;margin:7px 0 3px;text-transform:uppercase;">Predicted Opp Hand (Belief)</div>`;
+    for (const b of info.top_beliefs) {
+      const pct = (b.prob * 100).toFixed(1);
+      html += `<div class="prob-row"><span>${esc(b.card)}</span><span>${pct}%</span></div>
+               <div class="prob-bar-bg"><div class="prob-bar-fill belief" style="width:${pct}%"></div></div>`;
+    }
+  }
+  el.innerHTML = html;
+}
+
+function renderCardZone(st) {
+  const container = document.getElementById('card-zone-list');
+  if (activeCardZone === 'played') {
+    if (!st.card_history || st.card_history.length === 0) {
+      container.innerHTML = '<div style="font-size:10.5px;color:#64748b;">No cards played yet.</div>';
+      return;
+    }
+    container.innerHTML = st.card_history.map(h => `
+      <div class="hist-row ${h.side}">
+        <span style="color:#94a3b8;font-weight:700;">T${h.turn} ${h.ar === 0 ? 'HL' : 'AR'+h.ar}</span>
+        <span style="font-weight:800;color:${h.player==='US'?'#60a5fa':'#f87171'};">${h.player}</span>
+        <div>
+          <strong>#${h.card_num} ${esc(h.name)}</strong> <span style="color:#fbbf24;">(${h.ops}★)</span>
+          <div style="font-size:9px;color:#94a3b8;">${esc(h.mode)}${h.removed ? ' · REMOVED*' : ''}</div>
+        </div>
+      </div>
+    `).join('');
+  } else {
+    const list = activeCardZone === 'discard' ? st.deck.discard_cards : st.deck.removed_cards;
+    if (!list || list.length === 0) {
+      container.innerHTML = `<div style="font-size:10.5px;color:#64748b;">No cards in ${activeCardZone} pile.</div>`;
+      return;
+    }
+    container.innerHTML = list.map(c => `
+      <div class="hist-row ${c.side}">
+        <span style="color:#fbbf24;font-weight:700;">#${c.card_num}</span>
+        <span style="font-weight:700;color:#94a3b8;">${c.ops}★</span>
+        <div><strong>${esc(c.name)}</strong> <span style="font-size:9px;color:#64748b;">(${c.era.slice(0,2)})</span></div>
+      </div>
+    `).join('');
+  }
+}
+
+function render(st) {
+  if (!st) return;
+
+  // Populate checkpoint options in Opponent Selector once
+  if (!ckptsPopulated && st.vector_info && st.vector_info.checkpoints) {
+    ckptsPopulated = true;
+    const sel = document.getElementById('opp-select');
+    const extras = st.vector_info.checkpoints.filter(c => c !== 'checkpoints/rl_110m_champion.pt' && !c.endsWith('sft_110m.pt'));
+    for (const c of extras) {
+      const opt = document.createElement('option');
+      opt.value = 'llm::' + c;
+      opt.textContent = '🤖 RL: ' + c.split('/').pop().replace('.pt', '');
+      sel.insertBefore(opt, sel.children[1]);
+    }
+  }
+
+  // Header
+  const stgEl = document.getElementById('hdr-stage');
+  stgEl.textContent = st.war_stage.replace('_', ' ');
+  stgEl.className = 'badge ' + (st.war_stage === 'EARLY_WAR' ? 'ew' : (st.war_stage === 'MID_WAR' ? 'mw' : 'lw'));
+  document.getElementById('hdr-turn').textContent = `Turn ${st.turn} · ${st.phase} · AR ${st.action_round}/${st.max_ars}`;
+  const actEl = document.getElementById('hdr-active');
+  actEl.textContent = st.game_over ? `🏆 ${st.winner} WINS (${st.win_reason})` : `Active: ${st.active_player}`;
+  actEl.className = 'badge ' + (st.game_over ? 'over' : (st.active_player === 'US' ? 'us' : 'ussr'));
+
+  // Tracks Ribbon
+  const vpText = st.vp > 0 ? `+${st.vp} US` : (st.vp < 0 ? `${st.vp} USSR` : '0 (Tied)');
+  document.getElementById('vp-text').textContent = vpText;
+  const fill = document.getElementById('vp-fill');
+  const pct = Math.min(50, Math.abs(st.vp) / 20 * 50);
+  if (st.vp >= 0) { fill.style.left = '50%'; fill.style.width = pct + '%'; fill.style.background = '#2563eb'; }
+  else { fill.style.left = (50 - pct) + '%'; fill.style.width = pct + '%'; fill.style.background = '#dc2626'; }
+
+  document.getElementById('defcon-text').textContent = `DEFCON ${st.defcon}`;
+  document.getElementById('defcon-cells').innerHTML = [5,4,3,2,1].map(lvl =>
+    `<div class="def-cell ${st.defcon === lvl ? 'active-' + lvl : ''}">${lvl}</div>`
+  ).join('');
+  const defNotes = {
+    5: 'All regions open for Coups & Realigns',
+    4: 'No Coups/Realigns in Europe',
+    3: 'No Coups/Realigns in Europe or Asia',
+    2: '⚠ EU/Asia/ME locked — BG Coup = INSTANT LOSS!',
+    1: '☢ THERMONUCLEAR WAR — GAME OVER'
+  };
+  document.getElementById('defcon-note').textContent = defNotes[st.defcon] || '';
+
+  document.getElementById('milops-req').textContent = `Req: ${st.defcon}`;
+  const renderMil = (elId, val, cls) => {
+    document.getElementById(elId).innerHTML = [1,2,3,4,5].map(i =>
+      `<div class="mil-cell ${i <= val ? cls : ''} ${i === st.defcon ? 'req' : ''}"></div>`
+    ).join('');
+  };
+  renderMil('mil-us', st.milops.US, 'filled-us');
+  renderMil('mil-ussr', st.milops.USSR, 'filled-ussr');
+  document.getElementById('mil-us-txt').textContent = `${st.milops.US}/${st.defcon}`;
+  document.getElementById('mil-us-txt').style.color = st.milops.US < st.defcon ? '#f87171' : '#4ade80';
+  document.getElementById('mil-ussr-txt').textContent = `${st.milops.USSR}/${st.defcon}`;
+  document.getElementById('mil-ussr-txt').style.color = st.milops.USSR < st.defcon ? '#f87171' : '#4ade80';
+
+  document.getElementById('space-text').textContent = `US ${st.space_race.US} · USSR ${st.space_race.USSR}`;
+  document.getElementById('space-cells').innerHTML = [0,1,2,3,4,5,6,7,8].map(s => `
+    <div class="sp-cell ${[2,4,6,8].includes(s) ? 'perk' : ''}" title="${SPACE_LABELS[s]}">
+      <div class="sp-num">${s}</div>
+      <div class="sp-tokens">
+        ${st.space_race.US === s ? '<span class="sp-tok us">U</span>' : ''}
+        ${st.space_race.USSR === s ? '<span class="sp-tok ussr">S</span>' : ''}
+      </div>
+    </div>
+  `).join('');
+
+  // Prompt Bar + Ops Remaining + Active Card
+  document.getElementById('prompt-text').textContent = st.prompt;
+  const opsBadge = document.getElementById('ops-badge');
+  if (st.ops_remaining > 0) {
+    opsBadge.style.display = 'inline-block';
+    opsBadge.textContent = `${st.ops_remaining} Ops Left`;
+  } else {
+    opsBadge.style.display = 'none';
+  }
+  const acChip = document.getElementById('active-card-chip');
+  if (st.active_card) {
+    acChip.style.display = 'inline-block';
+    acChip.style.borderColor = st.active_card.side === 'US' ? '#3b82f6' : (st.active_card.side === 'USSR' ? '#ef4444' : '#f59e0b');
+    acChip.textContent = `Card: #${st.active_card.card_num} ${st.active_card.name} (${st.active_card.ops}★)`;
+    acChip.title = st.active_card.text;
+  } else {
+    acChip.style.display = 'none';
+  }
+  const metaDiv = document.getElementById('meta-btns');
+  metaDiv.innerHTML = '';
+  for (const m of st.meta_actions) {
+    const btn = document.createElement('button');
+    btn.className = 'action-btn';
+    btn.textContent = m.label;
+    btn.onclick = () => takeAction(m.action_id);
+    metaDiv.appendChild(btn);
+  }
+
+  // Regions + SE Asia Scoring Table
+  const regBody = document.getElementById('regions-tbody');
+  let regRows = Object.entries(st.regions).map(([rname, info]) => {
+    const netCls = info.net_vp > 0 ? 'vp-pos' : (info.net_vp < 0 ? 'vp-neg' : '');
+    const netStr = info.net_vp > 0 ? `+${info.net_vp}` : `${info.net_vp}`;
+    return `<tr>
+      <td style="font-weight:700;">${rname.replace('_',' ')}</td>
+      <td style="color:#60a5fa;">${info.us_countries} (${info.us_bg}/${info.total_bg})</td>
+      <td style="color:#f87171;">${info.ussr_countries} (${info.ussr_bg}/${info.total_bg})</td>
+      <td style="font-size:9.5px;">${TIER_NAMES[info.us_tier]}/${TIER_NAMES[info.ussr_tier]}</td>
+      <td class="${netCls}">${netStr}</td>
+    </tr>`;
+  }).join('');
+  if (st.se_asia) {
+    const se = st.se_asia;
+    const seCls = se.net_vp > 0 ? 'vp-pos' : (se.net_vp < 0 ? 'vp-neg' : '');
+    const seStr = se.scored ? 'Done' : (se.net_vp > 0 ? `+${se.net_vp}` : `${se.net_vp}`);
+    regRows += `<tr style="background:rgba(16,185,129,0.08);">
+      <td style="font-weight:700;color:#34d399;">SE Asia (#38)</td>
+      <td style="color:#60a5fa;">${se.us_countries} ctry</td>
+      <td style="color:#f87171;">${se.ussr_countries} ctry</td>
+      <td style="font-size:9.5px;color:#94a3b8;">Thai=2</td>
+      <td class="${seCls}">${seStr}</td>
+    </tr>`;
+  }
+  regBody.innerHTML = regRows;
+
+  // Effects & Deck Mini-Telemetry
+  document.getElementById('eff-count').textContent = st.effects.length;
+  document.getElementById('effects-list').innerHTML = st.effects.length
+    ? st.effects.map(e => `<span class="eff-pill">${e.replace(/_/g, ' ')}</span>`).join('')
+    : '<span style="font-size:10.5px;color:#64748b;">None active</span>';
+  document.getElementById('vec-legal').textContent = st.legal_count;
+  document.getElementById('mini-draw').textContent = st.deck.draw_pile;
+  document.getElementById('mini-reshuf').textContent = st.deck.reshuffle_count;
+  document.getElementById('dk-draw').textContent = st.deck.draw_pile;
+  document.getElementById('dk-disc').textContent = st.deck.discard_pile;
+  document.getElementById('dk-rem').textContent = st.deck.removed_pile;
+  document.getElementById('dk-future').textContent = st.deck.not_yet_added;
+  document.getElementById('dk-reshuf').textContent = st.deck.reshuffle_count;
+  document.getElementById('dk-since').textContent = st.deck.turns_since_reshuffle + 't';
+  document.getElementById('dk-total').textContent = `${st.deck.total_accounted}/110`;
+  renderCardZone(st);
+
+  // Render Spacious 1800x980 Steam-Style World Map
+  renderMap(st);
+
+  // Sync Undo/Redo & Steam Companion state
+  if (st.companion) {
+    const uBtn = document.getElementById('btn-undo');
+    const rBtn = document.getElementById('btn-redo');
+    uBtn.disabled = st.companion.undo_depth <= 0;
+    uBtn.textContent = st.companion.undo_depth > 0 ? `↩ Undo (${st.companion.undo_depth})` : '↩ Undo';
+    rBtn.disabled = st.companion.redo_depth <= 0;
+    queuedRollsLocal = [...(st.companion.forced_rolls || [])];
+    queuedChoicesLocal = (st.companion.forced_choices || []).map(x => x.card_num);
+    document.getElementById('queued-rolls-txt').textContent =
+      queuedRollsLocal.length ? `[${queuedRollsLocal.join(', ')}]` : '[random]';
+    document.getElementById('queued-choice-txt').textContent =
+      (st.companion.forced_choices || []).map(x => `#${x.card_num}`).join(',');
+    const dl = document.getElementById('unseen-cards-dl');
+    dl.innerHTML = (st.companion.unseen_cards || []).map(c =>
+      `<option value="#${c.card_num} ${esc(c.name)} (${c.ops}★ ${c.side})"></option>`
+    ).join('');
+  }
+
+  // Render Hand Tray (Respect Fair Play Mode when human plays US or USSR!)
+  const humanSide = document.getElementById('human-side').value;
+  const fairPlay = document.getElementById('fair-play').checked;
+  const mySide = (humanSide === 'US' || humanSide === 'STEAM_US') ? 'US' : ((humanSide === 'USSR' || humanSide === 'STEAM_USSR') ? 'USSR' : null);
+  const showSide = (mySide && fairPlay) ? mySide : (st.active_player === 'US' ? 'US' : 'USSR');
+  const oppSide = showSide === 'US' ? 'USSR' : 'US';
+  const hand = st.hands[showSide] || [];
+  document.getElementById('hand-title').textContent =
+    `${showSide} Hand (${hand.length} cards) · ${oppSide} holds ${(st.hands[oppSide] || []).length} cards`;
+
+  const row = document.getElementById('cards-row');
+  row.innerHTML = '';
+  for (const card of hand) {
+    const canClick = card.legal && (st.active_player === showSide);
+    const div = document.createElement('div');
+    div.className = `card ${card.is_scoring ? 'SCORING' : card.side} ${canClick ? 'legal' : ''}`;
+    if (canClick) div.onclick = () => takeAction(card.action_id);
+    div.innerHTML = `
+      <div class="card-hdr">
+        <span class="ops-star">${card.is_scoring ? 'VP' : card.ops}</span>
+        <span>#${card.card_num} · ${card.era.slice(0,2)}${card.remove_after_event ? '*' : ''}${card.defcon_risk ? ' ☢' : ''}</span>
+      </div>
+      <div class="card-body">
+        <div class="card-title">${esc(card.name)}</div>
+        <div class="card-text">${esc(card.text)}</div>
+      </div>
+    `;
+    row.appendChild(div);
+  }
+
+  // Dedicated Pinned China Card Slot
+  const chSlot = document.getElementById('china-slot');
+  const chOwnedByShown = st.china_card.owner === showSide;
+  const chCanPlay = chOwnedByShown && st.hands.china_legal && (st.active_player === showSide);
+  chSlot.className = 'china-slot' + (chCanPlay ? ' legal' : '');
+  chSlot.onclick = chCanPlay ? () => takeAction(st.hands.china_card.action_id) : null;
+  chSlot.innerHTML = `
+    <div style="display:flex;justify-content:space-between;align-items:center;">
+      <strong style="color:#fde047;font-size:11.5px;">★ THE CHINA CARD</strong>
+      <span class="ops-star" style="border-color:#fbbf24;">4+</span>
+    </div>
+    <div style="font-size:10px;color:#fecaca;line-height:1.3;">+1 Op (5 Ops!) if ALL Ops spent in Asia. +1 VP to holder at Final Scoring.</div>
+    <div style="display:flex;justify-content:space-between;font-size:10px;font-weight:800;">
+      <span style="color:${st.china_card.owner==='US'?'#93c5fd':'#fca5a5'};">Owner: ${st.china_card.owner}</span>
+      <span style="color:${st.china_card.face_up?'#4ade80':'#94a3b8'};">${st.china_card.face_up ? 'FACE UP' : 'FACE DOWN'}</span>
+    </div>
+  `;
+
+  // Event Log
+  document.getElementById('event-log').innerHTML =
+    st.event_log.slice().reverse().map(l => `<div class="log-item">${esc(l)}</div>`).join('');
+}
+
+function renderMap(st) {
+  const svg = document.getElementById('board-svg');
+  svg.innerHTML = '';
+  const ns = 'http://www.w3.org/2000/svg';
+  const mk = (tag, attrs) => {
+    const el = document.createElementNS(ns, tag);
+    for (const [k, v] of Object.entries(attrs || {})) el.setAttribute(k, v);
+    return el;
+  };
+
+  const byIdx = {};
+  const adjIdx = {};
+  for (const c of st.countries) { byIdx[c.idx] = c; adjIdx[c.idx] = new Set(); }
+  for (const [u, v] of st.edges) { adjIdx[u].add(v); adjIdx[v].add(u); }
+
+  // 1. Subtle Cold-War Regional Zone Backdrop Plates (Playdek-style geographic grouping!)
+  const zones = [
+    { x: 422, y: 24,  w: 698, h: 422, rx: 18, fill: '#6366f1', lbl: 'EUROPE',          lx: 510, ly: 54 },
+    { x: 632, y: 432, w: 686, h: 205, rx: 16, fill: '#f59e0b', lbl: 'MIDDLE EAST',     lx: 1120, ly: 438 },
+    { x: 1265,y: 315, w: 512, h: 625, rx: 18, fill: '#d97706', lbl: 'ASIA',            lx: 1645, ly: 344 },
+    { x: 1435,y: 505, w: 312, h: 358, rx: 16, fill: '#10b981', lbl: 'SE ASIA',         lx: 1630, ly: 848 },
+    { x: 425, y: 405, w: 695, h: 552, rx: 18, fill: '#84cc16', lbl: 'AFRICA',          lx: 455, ly: 938 },
+    { x: 46,  y: 396, w: 395, h: 306, rx: 16, fill: '#14b8a6', lbl: 'CENTRAL AMERICA', lx: 64,  ly: 686 },
+    { x: 200, y: 686, w: 402, h: 288, rx: 16, fill: '#22c55e', lbl: 'SOUTH AMERICA',   lx: 218, ly: 706 },
+  ];
+  for (const z of zones) {
+    svg.appendChild(mk('rect', { x: z.x, y: z.y, width: z.w, height: z.h, rx: z.rx, fill: z.fill, class: 'reg-zone' }));
+    const t = mk('text', { x: z.lx, y: z.ly, fill: z.fill, class: 'reg-title' });
+    t.textContent = z.lbl;
+    svg.appendChild(t);
+  }
+
+  // 2. Superpower Adjacency Dashed Lines (USA & USSR Hubs)
+  const edgeEls = [];
+  const [ux, uy] = BOARD_COORDS["__USA__"];
+  const [rx, ry] = BOARD_COORDS["__USSR__"];
+  for (const c of st.countries) {
+    const [cx, cy] = BOARD_COORDS[c.name] || [c.x * 1.8, c.y * 1.75];
+    if (c.adj_us) {
+      const l = mk('line', { x1: ux, y1: uy, x2: cx, y2: cy, class: 'edge sp' });
+      svg.appendChild(l);
+      edgeEls.push({ u: c.idx, v: -1, el: l });
+    }
+    if (c.adj_ussr) {
+      const l = mk('line', { x1: rx, y1: ry, x2: cx, y2: cy, class: 'edge sp' });
+      svg.appendChild(l);
+      edgeEls.push({ u: c.idx, v: -2, el: l });
+    }
+  }
+
+  // 3. Country-to-Country Adjacency Lines (Clean land + dashed sea!)
+  for (const [u, v] of st.edges) {
+    const cu = byIdx[u], cv = byIdx[v];
+    const [x1, y1] = BOARD_COORDS[cu.name];
+    const [x2, y2] = BOARD_COORDS[cv.name];
+    const isSea = SEA_EDGES.has(`${cu.name}||${cv.name}`) || SEA_EDGES.has(`${cv.name}||${cu.name}`);
+    const l = mk('line', { x1, y1, x2, y2, class: 'edge' + (isSea ? ' sea' : '') });
+    svg.appendChild(l);
+    edgeEls.push({ u, v, el: l });
+  }
+
+  // 4. Superpower Emblem Anchor Boxes (USA & USSR)
+  const drawHub = (x, y, title, sub, fill, stroke) => {
+    const g = mk('g');
+    g.appendChild(mk('rect', { x: x - 62, y: y - 28, width: 124, height: 56, rx: 10, fill, stroke, 'stroke-width': 2.5 }));
+    const t1 = mk('text', { x, y: y - 4, 'text-anchor': 'middle', fill: '#fff', 'font-size': 15, 'font-weight': 900, 'letter-spacing': 1.5 });
+    t1.textContent = title;
+    const t2 = mk('text', { x, y: y + 15, 'text-anchor': 'middle', fill: 'rgba(255,255,255,0.75)', 'font-size': 9.5, 'font-weight': 700 });
+    t2.textContent = sub;
+    g.appendChild(t1); g.appendChild(t2);
+    svg.appendChild(g);
+  };
+  drawHub(ux, uy, '★ U.S.A.', 'SUPERPOWER', '#1e3a8a', '#60a5fa');
+  drawHub(rx, ry, '★ U.S.S.R.', 'SUPERPOWER', '#7f1d1d', '#f87171');
+
+  // 5. Crisp Playdek / Steam-Style Country Cards (92 x 44, ZERO Overlap!)
+  const nodeEls = {};
+  const tooltip = document.getElementById('tooltip');
+
+  for (const c of st.countries) {
+    const [cx, cy] = BOARD_COORDS[c.name];
+    const x0 = cx - BOX_W / 2, y0 = cy - BOX_H / 2;
+    const g = mk('g', {
+      class: 'country-node' + (c.legal_target ? ' legal' : '') + (changedCountries.has(c.idx) ? ' changed' : '')
+    });
+    if (c.legal_target) g.onclick = () => takeAction(c.action_id);
+
+    // Outer card frame
+    g.appendChild(mk('rect', {
+      x: x0, y: y0, width: BOX_W, height: BOX_H,
+      class: 'c-frame' + (c.is_bg ? ' bg-card' : '')
+    }));
+
+    // Colored header bar (Deep Purple-Crimson for Battlegrounds, Regional tone for non-BGs!)
+    const hdrFill = c.is_bg ? '#6d28d9' : (REG_HEADER[c.region] || '#334155');
+    g.appendChild(mk('rect', { x: x0 + 1, y: y0 + 1, width: BOX_W - 2, height: 15, rx: 4, fill: hdrFill }));
+    // Square bottom corners of header strip
+    g.appendChild(mk('rect', { x: x0 + 1, y: y0 + 10, width: BOX_W - 2, height: 6, fill: hdrFill }));
+
+    // Country Name
+    const lbl = SHORT_NAME[c.name] || c.name;
+    const nm = mk('text', { x: x0 + 5, y: y0 + 12, class: 'c-hdr-txt' });
+    nm.textContent = (c.is_bg ? '★ ' : '') + lbl;
+    g.appendChild(nm);
+
+    // Corner Stability Box (top-right, exact GMT/Steam look!)
+    g.appendChild(mk('rect', { x: x0 + BOX_W - 16, y: y0 + 2, width: 14, height: 13, class: 'c-stab-box' }));
+    const stT = mk('text', { x: x0 + BOX_W - 9, y: y0 + 12, class: 'c-stab-txt' });
+    stT.textContent = c.stability;
+    g.appendChild(stT);
+
+    // Twin Side-by-Side Influence Squares (Left = US Blue, Right = USSR Red!)
+    const slotW = 41, slotH = 22, slotY = y0 + 19;
+    const usCls = c.controller === 'US' ? 'us-ctrl' : (c.us_inf > 0 ? 'us-pres' : 'empty');
+    const suCls = c.controller === 'USSR' ? 'su-ctrl' : (c.ussr_inf > 0 ? 'su-pres' : 'empty');
+
+    g.appendChild(mk('rect', { x: x0 + 3.5, y: slotY, width: slotW, height: slotH, class: 'inf-slot ' + usCls }));
+    if (c.us_inf > 0) {
+      const ut = mk('text', { x: x0 + 3.5 + slotW / 2, y: slotY + 16, class: 'inf-num ' + usCls });
+      ut.textContent = c.us_inf;
+      g.appendChild(ut);
+    }
+
+    g.appendChild(mk('rect', { x: x0 + BOX_W - 3.5 - slotW, y: slotY, width: slotW, height: slotH, class: 'inf-slot ' + suCls }));
+    if (c.ussr_inf > 0) {
+      const rt = mk('text', { x: x0 + BOX_W - 3.5 - slotW / 2, y: slotY + 16, class: 'inf-num ' + suCls });
+      rt.textContent = c.ussr_inf;
+      g.appendChild(rt);
+    }
+
+    // Subtle green dot on SE Asia countries (#38 Scoring awareness!)
+    if (c.is_se_asia) {
+      g.appendChild(mk('circle', { cx: x0 + BOX_W / 2, cy: slotY + 11, r: 2.5, fill: '#34d399' }));
+    }
+
+    // Hover: Rich Tooltip + Highlight ALL Adjacent Edges & Neighbors!
+    g.onmouseenter = () => {
+      for (const e of edgeEls) {
+        if (e.u === c.idx || e.v === c.idx) e.el.classList.add('hi');
+      }
+      for (const nb of adjIdx[c.idx]) {
+        if (nodeEls[nb]) nodeEls[nb].classList.add('nb-hi');
+      }
+      const tags = [];
+      if (c.is_bg) tags.push('⭐ Battleground');
+      if (c.is_se_asia) tags.push(c.name === 'Thailand' ? '🌿 SE Asia (+2 VP)' : '🌿 SE Asia (+1 VP)');
+      if (c.is_west_europe && c.is_east_europe) tags.push('W/E Europe');
+      else if (c.is_west_europe) tags.push('West Europe');
+      else if (c.is_east_europe) tags.push('East Europe');
+      if (c.adj_us) tags.push('Adj USA (+1 VP)');
+      if (c.adj_ussr) tags.push('Adj USSR (+1 VP)');
+      tooltip.style.display = 'block';
+      tooltip.innerHTML = `<strong style="font-size:12.5px;">${esc(c.name)}</strong><br/>
+        <span style="color:#94a3b8;">${c.region.replace('_',' ')} · Stability <strong>${c.stability}</strong></span>${tags.length ? '<br/><span style="color:#fde68a;font-size:10.5px;">' + tags.join(' · ') + '</span>' : ''}<br/>
+        US <strong style="color:#60a5fa;">${c.us_inf}</strong> &nbsp;|&nbsp; USSR <strong style="color:#f87171;">${c.ussr_inf}</strong> &nbsp;|&nbsp; Ctrl: <strong>${c.controller}</strong>` +
+        (c.legal_target ? '<br/><span style="color:#22d3ee;font-weight:700;">▶ Click to select</span>' : '');
+    };
+    g.onmousemove = (ev) => {
+      const rect = document.getElementById('map-wrap').getBoundingClientRect();
+      tooltip.style.left = Math.min(rect.width - 255, Math.max(8, ev.clientX - rect.left + 14)) + 'px';
+      tooltip.style.top = Math.max(8, ev.clientY - rect.top - 72) + 'px';
+    };
+    g.onmouseleave = () => {
+      tooltip.style.display = 'none';
+      for (const e of edgeEls) e.el.classList.remove('hi');
+      for (const nb of adjIdx[c.idx]) {
+        if (nodeEls[nb]) nodeEls[nb].classList.remove('nb-hi');
+      }
+    };
+
+    nodeEls[c.idx] = g;
+    svg.appendChild(g);
+  }
+  applyCamera();
+}
+
+async function openReplayModal() {
+  const res = await fetch('/api/replay_markdown');
+  const data = await res.json();
+  document.getElementById('replay-pre').textContent = data.markdown;
+  document.getElementById('replay-modal').style.display = 'flex';
+}
+function copyReplay() {
+  navigator.clipboard.writeText(document.getElementById('replay-pre').textContent);
+}
+
+fetchState();
+</script>
+</body>
+</html>
