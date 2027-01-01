@@ -233,7 +233,7 @@ def _sync_global_champion(data: Dict[str, Any], root_dir: Optional[Path] = None)
             continue
         entry["size_mb"] = round(p.stat().st_size / (1024 * 1024), 2)
         entry["is_champion"] = False
-        is_v1_base = (k == data.get("v1_baseline_key")) or (entry.get("eval_anchor") == "v1_best_baseline")
+        is_v1_base = (k == data.get("v1_baseline_key")) or (entry.get("stage") == "v1 Baseline (102M)")
         is_ms = is_milestone_key(k) or is_v1_base
         entry["status"] = "MILESTONE" if is_ms else "ACTIVE"
         if entry.get("elo") is None and entry.get("vs_heur_wr") is None:
@@ -282,8 +282,9 @@ def _default_state() -> Dict[str, Any]:
 
 
 def _active_bt_node_set(data: Dict[str, Any], extra_ids: Optional[set] = None) -> Optional[set]:
-    """Return active Pure-RL Bradley-Terry node IDs (strictly excludes retired/sunsetted baselines
-    such as `heldout_gm`, heuristics, and train styles so Elo is 100% pure RL-vs-RL).
+    """Return Pure-RL Bradley-Terry node IDs (keeps historical pruned RL rungs so disk eviction
+    never breaks BT transitivity or distorts surviving Elo ratings, while strictly excluding
+    retired/sunsetted heuristic/style baselines so Elo is 100% pure RL-vs-RL).
     Returns None when `checkpoints` is empty (preserving standalone unit tests of `record_match_results`).
     """
     ckpts = data.get("checkpoints") or {}
@@ -291,7 +292,7 @@ def _active_bt_node_set(data: Dict[str, Any], extra_ids: Optional[set] = None) -
         return None
     active: set = {eid for eid in (extra_ids or ()) if eid not in BASELINES}
     for k, ent in ckpts.items():
-        if k in BASELINES or ent.get("status") in ("PRUNED", "BASELINE", "HELDOUT", "TRAIN_STYLE"):
+        if k in BASELINES or ent.get("status") in ("BASELINE", "HELDOUT", "TRAIN_STYLE"):
             continue
         active.add(k)
         if ent.get("source_key") and str(ent["source_key"]) not in BASELINES:
@@ -471,6 +472,17 @@ def _recompute_global_elos_locked(
             if (bta, btb) in h2h_wr:
                 mat[f"{ka}||{kb}"] = h2h_wr[(bta, btb)]
                 g_mat[f"{ka}||{kb}"] = h2h_g[(bta, btb)]
+
+    # Keep Elo trajectory history synced to latest Global BT Elo (prevents stale pre-calibration spikes)
+    elo_by_file: Dict[str, float] = {}
+    for k, entry in ckpts.items():
+        if entry.get("elo") is not None:
+            fname = entry.get("file") or Path(k).name
+            elo_by_file[fname] = float(entry["elo"])
+    for h in data.get("history") or []:
+        h_file = h.get("checkpoint")
+        if h_file and h_file in elo_by_file:
+            h["elo"] = elo_by_file[h_file]
 
     data["tournament"] = {
         "updated_at": time.time(),

@@ -20,7 +20,7 @@ import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from training.leaderboard import DEFAULT_STORE_PATH, REPO_ROOT, load_leaderboard
+from training.leaderboard import DEFAULT_STORE_PATH, REPO_ROOT, _recompute_global_elos_locked, load_leaderboard
 
 WEB_DASHBOARD = REPO_ROOT / "web" / "dashboard.html"
 REPLAY_DIR = REPO_ROOT / "replays"
@@ -69,6 +69,21 @@ def build_static_dashboard_html(max_replays: int = 6) -> str:
     """Embed live leaderboard JSON, GPU telemetry, and recent traces into a standalone static HTML."""
     raw_html = WEB_DASHBOARD.read_text(encoding="utf-8")
     lb = load_leaderboard(DEFAULT_STORE_PATH)
+    # Re-solve full-graph Global BT Elo in memory so snapshot always reflects latest calibrated ratings
+    if lb.get("match_ledger"):
+        _recompute_global_elos_locked(lb, base_dir=REPO_ROOT)
+    # Sync Elo trajectory history points to latest calibrated Global BT Elos (avoids stale pre-anchor spikes)
+    elo_by_file = {
+        (e.get("file") or Path(k).name): float(e["elo"])
+        for k, e in (lb.get("checkpoints") or {}).items()
+        if e.get("elo") is not None
+    }
+    if elo_by_file and lb.get("history"):
+        lb = dict(lb)
+        lb["history"] = [
+            ({**h, "elo": elo_by_file[h["checkpoint"]]} if h.get("checkpoint") in elo_by_file else h)
+            for h in lb["history"]
+        ]
     # Trim rl_step_history to latest 250 steps so mobile loads stay fast & crisp
     if len(lb.get("rl_step_history", [])) > 250:
         lb = dict(lb)

@@ -855,9 +855,10 @@ def run_v2_ppo_campaign(cfg: V2CampaignConfig) -> None:
             ud1_1 = float(gate_s1["a_unforced_d1_pct"])
             hs_1 = float(gate_s1["a_held_scoring_pct"])
 
-            # Stage-2 40g confirmation ONLY when Stage-1 passes >= 55% & safety guards (eliminates 26.8% coin-flip ratchet!)
+            # Stage-2 40g confirmation when Stage-1 passes >= 55% & safety pre-screen (allow 2/40=5% hs on
+            # 40g sample while keeping the final 80g promotion gate strictly <= 4% so 1 unlucky card never blocks!)
             gate_res = gate_s1
-            if wr1 >= 0.55 and ud1_1 <= 0.08 and hs_1 <= 0.04:
+            if wr1 >= 0.55 and ud1_1 <= 0.08 and hs_1 <= 0.06:
                 gate_s2 = run_v2_arena(
                     agent_a=rollout_shadow,
                     agent_b=champ_eval,
