@@ -567,9 +567,19 @@ function cleanTitle(e) {
   if (f === 'heuristic' || e.key === 'heuristic') return 'Legacy Heuristic v1 (1492 Anchor)';
   if (f === 'random' || e.key === 'random') return 'Uniform Legal Random';
   if (f === 'rl_110m_champion.pt') {
+    if (e.eval_anchor === 'v1_best_baseline' || e.stage === 'v1 Baseline (102M)') {
+      return '🏛 v1 Best Champion (102M · 275k Baseline)';
+    }
     if (e.is_champion) return '102M Full-RL+GNN Champion';
     const kTxt = e.total_games ? ` · ${(e.total_games / 1000).toFixed(1)}k` : '';
     return `102M Full-RL+GNN${kTxt}`;
+  }
+  if (f === 'champion_v2_200m.pt') return 'v2.1 196M Causal+Graphormer Champion';
+  if (f === 'distill_v2_200m.pt') return 'v2.1 196M Distilled Seed';
+  const mv2 = f.match(/^v2_iter_(\d+)\.pt$/);
+  if (mv2) {
+    const kTxt = e.total_games ? ` · ${(e.total_games / 1000).toFixed(1)}k` : ` · Iter ${Number(mv2[1])}`;
+    return `v2.1 196M Causal+Graphormer${kTxt}`;
   }
   if (f === 'sft_110m.pt') return '102M Full-RL+GNN SFT Warm-Start';
   const mm = f.match(/^milestone_(\d+)k(?:_elo(\d+))?\.pt$/);
@@ -1303,10 +1313,13 @@ function renderAll() {
     return true;
   });
 
-  // Champion Spotlight (top Pure-RL neural model)
+  // Champion Spotlight: spotlight top active v2 model (not frozen v1 baseline) when v2 campaign is anchored to v1!
+  const v1BaseKeyHero = lb.v1_baseline_key || null;
   const topActiveModel = rlRows[0] || null;
-  const runnerUpModel = rlRows[1] || null;
-  const champ = topActiveModel;
+  const v2Rows = v1BaseKeyHero ? rlRows.filter(e => e.key !== v1BaseKeyHero) : rlRows;
+  const activeV2Champ = v2Rows[0] || topActiveModel;
+  const runnerUpModel = (v1BaseKeyHero && v2Rows.length >= 2) ? v2Rows[1] : (rlRows[1] || null);
+  const champ = activeV2Champ;
   const gmReg = lb.gm_regression || null;
   if (champ) {
     document.getElementById('champ-name').textContent = '👑 ' + cleanTitle(champ);
@@ -1315,12 +1328,20 @@ function renderAll() {
     document.getElementById('champ-stage').textContent = `${champ.stage}${gTxt}${cTs ? ' · ' + fmtShortTime(cTs) : ''}`;
     document.getElementById('champ-elo').textContent = champ.elo != null
       ? `${Math.round(champ.elo)}${champ.elo_se ? ' ±' + Math.round(champ.elo_se) : ''}` : '—';
+    const v1BaseKey = v1BaseKeyHero;
+    const v1BaseElo = lb.v1_baseline_elo != null ? Number(lb.v1_baseline_elo) : null;
     const leadDelta = (champ.elo != null && runnerUpModel && runnerUpModel.elo != null)
       ? Math.round(champ.elo - runnerUpModel.elo) : null;
+    const vsV1Delta = (v1BaseKey && v1BaseElo != null && champ.key !== v1BaseKey && champ.elo != null)
+      ? Math.round(champ.elo - v1BaseElo) : null;
     const gCntTxt = champ.eval_games ? ` · ${champ.eval_games}g RL` : '';
-    document.getElementById('champ-elo-delta').innerHTML = leadDelta != null
-      ? `<span class="good">+${leadDelta} vs #2</span><span class="muted">${gCntTxt}</span>`
-      : `<span class="muted">Rank #1${gCntTxt}</span>`;
+    document.getElementById('champ-elo-delta').innerHTML = vsV1Delta != null
+      ? `<span class="${vsV1Delta >= 0 ? 'good' : 'mid'}">${vsV1Delta >= 0 ? '+' : ''}${vsV1Delta} vs v1 Best (${Math.round(v1BaseElo)})</span><span class="muted">${gCntTxt}</span>`
+      : (leadDelta != null
+          ? `<span class="good">+${leadDelta} vs #2</span><span class="muted">${gCntTxt}</span>`
+          : (v1BaseKey && champ.key === v1BaseKey
+              ? `<span class="muted">v1 Baseline (${Math.round(v1BaseElo ?? 1500)})</span>`
+              : `<span class="muted">Rank #1${gCntTxt}</span>`));
 
     // Standalone Held-Out GM Regression Sanity Test (strictly NOT in Elo)
     const regWr = (gmReg && gmReg.wr != null) ? gmReg.wr : champ.vs_heldout_wr;
@@ -1429,7 +1450,9 @@ function renderAll() {
     visible.sort((a, b) => (getEntryTime(a.e) || 0) - (getEntryTime(b.e) || 0));
   }
   const rlVisCount = rlRows.length;
-  document.getElementById('lb-count').textContent = `Top ${rlVisCount} Pure-RL checkpoint${rlVisCount === 1 ? '' : 's'} (RL-vs-RL Bradley-Terry Elo · Top 3 feed League)`;
+  document.getElementById('lb-count').textContent = lb.v1_baseline_key
+    ? `v2 Pure-RL Leaderboard (${rlVisCount} entries · anchored to v1 Best = ${Math.round(lb.v1_baseline_elo ?? 1500)})`
+    : `Top ${rlVisCount} Pure-RL checkpoint${rlVisCount === 1 ? '' : 's'} (RL-vs-RL Bradley-Terry Elo · Top 3 feed League)`;
 
   const champEloRef = topActiveModel && topActiveModel.elo != null ? topActiveModel.elo : null;
   const tbody = document.getElementById('lb-tbody');
@@ -1438,11 +1461,15 @@ function renderAll() {
     const isOpen = expandedCkptKey === e.key;
     const rowCls = `lb-row ${isBestModel ? 'row-champ' : ''}`;
 
-    const stPill = isBestModel
-      ? '<span class="pill champ">👑 CHAMPION</span>'
-      : (e.status === 'MILESTONE'
-          ? '<span class="pill milestone">🏛 MILESTONE</span>'
-          : (eloRank <= 3 ? '<span class="pill active">⚔ LEAGUE TOP-3</span>' : '<span class="pill active">ACTIVE RL</span>'));
+    const isV1Base = (lb.v1_baseline_key && e.key === lb.v1_baseline_key) || e.stage === 'v1 Baseline (102M)';
+    const isActiveV2Champ = activeV2Champ && e.key === activeV2Champ.key && !isV1Base;
+    const stPill = isV1Base
+      ? `<span class="pill milestone">🏛 V1 BASELINE (${Math.round(lb.v1_baseline_elo ?? 1500)})</span>`
+      : (isActiveV2Champ
+          ? '<span class="pill champ">👑 v2 CHAMPION</span>'
+          : (e.status === 'MILESTONE'
+              ? '<span class="pill milestone">🏛 MILESTONE</span>'
+              : (eloRank <= 3 ? '<span class="pill active">⚔ LEAGUE TOP-3</span>' : '<span class="pill active">ACTIVE RL</span>')));
 
     const metaParts = [stPill];
     if (e.total_games != null) metaParts.push(`<span class="num">${e.total_games.toLocaleString()}g</span>`);
@@ -1518,16 +1545,20 @@ function renderAll() {
       const winStr = (e.win_reasons && Object.keys(e.win_reasons).length)
         ? `<div class="muted" style="font-size:11px;margin-top:6px;">Wins by stop reason: ${Object.entries(e.win_reasons).map(([k, v]) => `<strong>${k.replace(/_/g, ' ')}</strong> (${v})`).join(' · ')}</div>`
         : '';
-      const fpChips = (e.style_stats && Object.keys(e.style_stats).length)
-        ? `<div class="stop-chips" style="margin-bottom:7px;"><span class="muted" style="font-size:10.5px;align-self:center;">9D Playstyle:</span> ` +
-          `<span class="stop-chip num">Overctrl <strong>${e.style_stats.overprotect_ops_pct}%</strong></span>` +
-          `<span class="stop-chip num">2-for-1 <strong>${e.style_stats.double_cost_ops_pct}%</strong></span>` +
-          `<span class="stop-chip num">BG <strong>${e.style_stats.bg_ops_pct}%</strong></span>` +
-          `<span class="stop-chip num">Thailand <strong>${e.style_stats.thailand_ctrl_pct}%</strong></span>` +
-          `<span class="stop-chip num">Coup <strong>${e.style_stats.coup_pct}%</strong></span>` +
-          `<span class="stop-chip num">Realign <strong>${e.style_stats.realign_pct}%</strong></span>` +
-          `<span class="stop-chip num">Event <strong>${e.style_stats.event_pct}%</strong></span>` +
-          `<span class="stop-chip num">AR7 Flips <strong>${e.style_stats.late_ar_bg_flips}</strong></span>` +
+      const ss = e.style_stats || {};
+      const fpItems = [
+        ['Overctrl', ss.overprotect_ops_pct, '%'],
+        ['2-for-1', ss.double_cost_ops_pct, '%'],
+        ['BG', ss.bg_ops_pct, '%'],
+        ['Thailand', ss.thailand_ctrl_pct, '%'],
+        ['Coup', ss.coup_pct, '%'],
+        ['Realign', ss.realign_pct, '%'],
+        ['Event', ss.event_pct, '%'],
+        ['AR7 Flips', ss.late_ar_bg_flips, ''],
+      ].filter(([, v]) => v !== null && v !== undefined);
+      const fpChips = fpItems.length
+        ? `<div class="stop-chips" style="margin-bottom:7px;"><span class="muted" style="font-size:10.5px;align-self:center;">Playstyle:</span> ` +
+          fpItems.map(([lbl, val, suf]) => `<span class="stop-chip num">${lbl} <strong>${val}${suf}</strong></span>`).join('') +
           `</div>`
         : '';
       detailRow = `<tr class="detail-row"><td colspan="9">
@@ -1571,7 +1602,14 @@ function renderAll() {
     h2hSec.style.display = 'flex';
     document.getElementById('h2h-time').textContent = `Updated ${new Date((t.updated_at || 0) * 1000).toLocaleTimeString()}`;
     const shortName = (k) => {
+      if (lb.v1_baseline_key && k === lb.v1_baseline_key) return 'v1 Best (1500)';
       const ent = (lb.checkpoints || {})[k];
+      const isV2 = k.includes('v2_') || (ent && String(ent.stage || '').toLowerCase().includes('v2'));
+      if (isV2) {
+        if (ent && ent.total_games) return `v2 ${(ent.total_games / 1000).toFixed(1)}k`;
+        if (k.includes('iter_000000')) return 'v2 Iter 0';
+        return 'v2 Champ';
+      }
       if (ent && ent.total_games) return `RL ${(ent.total_games / 1000).toFixed(1)}k`;
       const m = k.match(/_(\d+)g\.pt$/);
       if (m) return `RL ${(Number(m[1]) / 1000).toFixed(1)}k`;

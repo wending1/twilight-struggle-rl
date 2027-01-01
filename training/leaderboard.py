@@ -102,6 +102,9 @@ PROTECTED_NAMES = {
     "rl_110m_latest.pt",
     "rl_05b_full_latest.pt",
     "untrained_qwen05b.pt",
+    "distill_v2_200m.pt",
+    "champion_v2_200m.pt",
+    "latest_v2_200m.pt",
 }
 
 BASELINES = ("random", "heuristic", "heuristic_v2", "heuristic_v3") + ALL_STYLE_BOTS
@@ -161,7 +164,17 @@ def format_checkpoint_label(key: str, stage: str = "", total_games: Optional[int
         return f"Hall-of-Fame Milestone · {Path(norm).stem}{g_suffix}"
 
     if fname == "rl_110m_champion.pt":
+        if stage == "v1 Baseline (102M)":
+            return f"v1 Best Champion (102M Baseline){g_suffix}"
         return f"102M Full-RL+GNN Champion{g_suffix}"
+    if fname == "champion_v2_200m.pt":
+        return f"v2.1 196M Causal+Graphormer Champion{g_suffix}"
+    if fname == "distill_v2_200m.pt":
+        return "v2.1 196M Distilled Seed (0g RL)"
+    mv2 = re.match(r"v2_iter_(\d+)\.pt$", fname)
+    if mv2:
+        it_num = int(mv2.group(1))
+        return f"v2.1 196M Causal+Graphormer{g_suffix} (Iter {it_num})"
     if fname == "sft_110m.pt":
         return "102M Full-RL+GNN SFT Warm-Start"
     if fname == "rl_28m_champion.pt":
@@ -220,7 +233,8 @@ def _sync_global_champion(data: Dict[str, Any], root_dir: Optional[Path] = None)
             continue
         entry["size_mb"] = round(p.stat().st_size / (1024 * 1024), 2)
         entry["is_champion"] = False
-        is_ms = is_milestone_key(k)
+        is_v1_base = (k == data.get("v1_baseline_key")) or (entry.get("eval_anchor") == "v1_best_baseline")
+        is_ms = is_milestone_key(k) or is_v1_base
         entry["status"] = "MILESTONE" if is_ms else "ACTIVE"
         if entry.get("elo") is None and entry.get("vs_heur_wr") is None:
             continue
@@ -370,7 +384,14 @@ def _recompute_global_elos_locked(
     elos, se_map, games_map = solve_global_elo(pair_tuples)
     if not elos:
         return {}
-    elos = _apply_continuity_shift(elos, prev_rl_elos)
+    v1_base_key = data.get("v1_baseline_key")
+    v1_base_elo = float(data.get("v1_baseline_elo", 1500.0))
+    if v1_base_key and v1_base_key in elos:
+        shift = v1_base_elo - elos[v1_base_key]
+        elos = {k: round(float(v + shift), 1) for k, v in elos.items()}
+        se_map[v1_base_key] = 0.0
+    else:
+        elos = _apply_continuity_shift(elos, prev_rl_elos)
 
     # Build quick lookup of head-to-head (wr_pct, games) for every directed pair (x, y)
     h2h_wr: Dict[tuple, float] = {}
@@ -532,6 +553,11 @@ def get_global_elo_map(path: Path = DEFAULT_STORE_PATH) -> Dict[str, float]:
             cur[0] += w_a
             cur[1] += float(g)
     elos, _, _ = solve_global_elo({k: (v[0], int(round(v[1]))) for k, v in pair_stats.items()})
+    v1_base_key = data.get("v1_baseline_key")
+    v1_base_elo = float(data.get("v1_baseline_elo", 1500.0))
+    if v1_base_key and v1_base_key in elos:
+        shift = v1_base_elo - elos[v1_base_key]
+        return {k: round(float(v + shift), 1) for k, v in elos.items()}
     return _apply_continuity_shift(elos, _prev_rl_elo_map(data))
 
 
@@ -786,7 +812,7 @@ def register_checkpoint(
             created_ts = float(src_ts) if src_ts is not None else now_ts
         else:
             created_ts = file_mtime if not prev.get("created_at") else prev["created_at"]
-        is_ms = is_milestone_key(norm_key)
+        is_ms = is_milestone_key(norm_key) or (norm_key == data.get("v1_baseline_key")) or (eff_anchor == "v1_best_baseline")
         eff_gm_wr = gm_regression_wr if gm_regression_wr is not None else (
             vs_heur_wr if (eff_anchor == HELDOUT_STYLE_BOT and vs_heur_wr is not None) else prev.get("vs_heldout_wr")
         )
@@ -927,6 +953,95 @@ def register_checkpoint(
                     ])
 
         save_leaderboard(data, path)
+
+
+def reset_leaderboard_for_v2(
+    v1_baseline_ckpt: str = "checkpoints/rl_110m_champion.pt",
+    baseline_elo: float = 1500.0,
+    active_stage: str = "v2.1 Distill (196M)",
+    active_message: str = "Distilling frozen v1 Best Champion into v2.1 (195.67M)...",
+    path: Path = DEFAULT_STORE_PATH,
+    archive_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Archive legacy v1 leaderboard safely and reset cleanly for v2 with v1 Best Champion anchored at 1500."""
+    with _leaderboard_lock(path):
+        base_dir = path.parent.parent
+        old_data = load_leaderboard(path) if path.exists() else _default_state()
+        arch = archive_path if archive_path is not None else (path.parent / "leaderboard_v1_archive.json")
+        if path.exists() and not arch.exists():
+            shutil.copy2(str(path), str(arch))
+
+        v1_key = _normalize_key(v1_baseline_ckpt, base_dir=base_dir)
+        old_v1 = dict((old_data.get("checkpoints") or {}).get(v1_key) or {})
+        v1_p = base_dir / v1_key
+        size_mb = round(v1_p.stat().st_size / (1024 * 1024), 2) if v1_p.exists() else float(old_v1.get("size_mb") or 0.0)
+        now_ts = time.time()
+
+        fresh = _default_state()
+        fresh["v1_baseline_key"] = v1_key
+        fresh["v1_baseline_elo"] = float(baseline_elo)
+        fresh["active_run"] = {
+            "status": "RUNNING",
+            "stage": active_stage,
+            "round": 1,
+            "total_rounds": 10,
+            "message": active_message,
+            "started_at": now_ts,
+        }
+        v1_entry = {
+            "key": v1_key,
+            "name": f"v1 Best Champion (102M Baseline) · {int(old_v1.get('total_games') or 275200):,}g",
+            "file": v1_p.name,
+            "path": v1_key,
+            "stage": "v1 Baseline (102M)",
+            "round": old_v1.get("round", 4),
+            "total_games": int(old_v1.get("total_games") or 275200),
+            "eval_anchor": "v1_best_baseline",
+            "source_key": None,
+            "vs_heldout_wr": old_v1.get("vs_heldout_wr"),
+            "vs_heldout_us": old_v1.get("vs_heldout_us"),
+            "vs_heldout_ussr": old_v1.get("vs_heldout_ussr"),
+            "gm_regression_games": old_v1.get("gm_regression_games"),
+            "style_stats": old_v1.get("style_stats"),
+            "defcon1_pct": old_v1.get("defcon1_pct"),
+            "unforced_d1_pct": old_v1.get("unforced_d1_pct"),
+            "trapped_d1_pct": old_v1.get("trapped_d1_pct"),
+            "forced_d1_pct": old_v1.get("forced_d1_pct"),
+            "opp_d1_pct": old_v1.get("opp_d1_pct"),
+            "held_sc_pct": old_v1.get("held_sc_pct"),
+            "avg_turn": old_v1.get("avg_turn"),
+            "avg_space_us": old_v1.get("avg_space_us"),
+            "avg_space_ussr": old_v1.get("avg_space_ussr"),
+            "avg_milops_loss_us": old_v1.get("avg_milops_loss_us"),
+            "avg_milops_loss_ussr": old_v1.get("avg_milops_loss_ussr"),
+            "reasons": old_v1.get("reasons"),
+            "stop_reasons": old_v1.get("stop_reasons"),
+            "win_reasons": old_v1.get("win_reasons"),
+            "loss_reasons": old_v1.get("loss_reasons"),
+            "elo": float(baseline_elo),
+            "elo_se": 0.0,
+            "eval_games": 0,
+            "is_champion": True,
+            "promoted": True,
+            "status": "MILESTONE",
+            "size_mb": size_mb,
+            "created_at": float(v1_p.stat().st_mtime) if v1_p.exists() else now_ts,
+            "updated_at": now_ts,
+        }
+        fresh["checkpoints"][v1_key] = v1_entry
+        fresh["champion"] = v1_key
+        if old_v1.get("vs_heldout_wr") is not None:
+            fresh["gm_regression"] = {
+                "wr": round(float(old_v1["vs_heldout_wr"]), 1),
+                "us_wr": round(float(old_v1["vs_heldout_us"]), 1) if old_v1.get("vs_heldout_us") is not None else None,
+                "ussr_wr": round(float(old_v1["vs_heldout_ussr"]), 1) if old_v1.get("vs_heldout_ussr") is not None else None,
+                "games": int(old_v1.get("gm_regression_games") or 16),
+                "checkpoint": v1_p.name,
+                "total_games": int(old_v1.get("total_games") or 275200),
+                "updated_at": now_ts,
+            }
+        save_leaderboard(fresh, path)
+        return fresh
 
 
 def record_tournament_results(

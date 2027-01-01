@@ -34,7 +34,7 @@ def main() -> None:
     p.add_argument("--explore-temp", type=float, default=1.25)
     p.add_argument("--eval-every", type=int, default=4)
     p.add_argument("--eval-pairs", type=int, default=20)
-    p.add_argument("--v1-anchor-elo", type=float, default=1868.0)
+    p.add_argument("--v1-anchor-elo", type=float, default=1500.0)
     p.add_argument("--v1-bench-every-gates", type=int, default=2)
     p.add_argument("--max-iters", type=int, default=0)
     p.add_argument("--no-grad-ckpt", action="store_true")

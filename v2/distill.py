@@ -24,14 +24,23 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from encoding.action_space import ACT_CONFIRM_DONE, card_action
+from encoding.action_space import (
+    ACT_CONFIRM_DONE,
+    ACT_OP_REALIGN,
+    action_to_country_idx,
+    card_action,
+    country_action,
+    is_country_action,
+)
 from encoding.vectorizer import HIST_LEN, encode_actor_obs
-from engine.board import Side
+from engine.board import ADJACENCY, COUNTRIES, Side
 from engine.cards import NUM_CARDS
 from engine.fsm import TwilightStruggleEnv
-from engine.state import DecisionType
+from engine.rules import get_country_controller, is_battleground, legal_realign_targets
+from engine.state import DecisionType, GameState
 from model.hf_policy import TwilightStruggleLLMPolicy
 from model.inference import resolve_device
+from training.leaderboard import update_active_run
 from training.rewards import RewardConfig, compute_terminal_reward
 from v2.action_space import (
     NUM_ACTIONS_V2,
@@ -77,6 +86,95 @@ def _v1_teacher_batch(
     return out.probs.cpu().numpy(), out.value.cpu().numpy()
 
 
+def _realign_net_modifier(state: GameState, player: Side, cid: int) -> int:
+    """Exact GMT Twilight Struggle net realignment modifier (matches `engine/rules.py:resolve_realignment`)."""
+    c = COUNTRIES[cid]
+    us_mod = 0
+    ussr_mod = 0
+    if state.influence[Side.US, cid] > state.influence[Side.USSR, cid]:
+        us_mod += 1
+    elif state.influence[Side.USSR, cid] > state.influence[Side.US, cid]:
+        ussr_mod += 1
+    if c.adj_us:
+        us_mod += 1
+    if c.adj_ussr:
+        ussr_mod += 1
+    for nb in ADJACENCY[cid]:
+        nb_ctrl = get_country_controller(state, nb)
+        if nb_ctrl == Side.US:
+            us_mod += 1
+        elif nb_ctrl == Side.USSR:
+            ussr_mod += 1
+    if "iran_contra_us" in state.effects:
+        us_mod -= 1
+    return (us_mod - ussr_mod) if player == Side.US else (ussr_mod - us_mod)
+
+
+def _rank_good_realign_targets(
+    state: GameState, player: Side, candidate_cids: List[int]
+) -> Tuple[List[Tuple[int, int, bool, float]], bool]:
+    """Score legal realignment targets by exact modifier + Battleground + opp-control strategic value.
+
+    Returns `(scored_list[(cid, net_mod, is_bg, score)], has_strong_trigger)`:
+      - `has_strong_trigger` is True ONLY when a genuinely valuable realignment exists
+        (`mod >= +1` Battleground OR `mod >= +2` opp-controlled `stab >= 2` country) —
+        strictly excluding useless low-value / negative-mod targets!
+    """
+    opp = player.opponent()
+    scored: List[Tuple[int, int, bool, float]] = []
+    has_strong = False
+    for cid in candidate_cids:
+        net_mod = _realign_net_modifier(state, player, cid)
+        bg = is_battleground(state, cid)
+        opp_ctrl = get_country_controller(state, cid) == opp
+        stab = COUNTRIES[cid].stability
+        opp_inf = int(state.influence[opp, cid])
+        if (bg and net_mod >= 1) or (opp_ctrl and net_mod >= 2 and stab >= 2):
+            has_strong = True
+        score = (
+            2.2 * float(net_mod)
+            + (4.5 if bg else 0.0)
+            + (2.0 if opp_ctrl else 0.0)
+            + 0.5 * float(stab)
+            + (0.6 if opp_inf <= 3 else 0.0)
+        )
+        scored.append((cid, net_mod, bg, score))
+    return scored, has_strong
+
+
+def _build_realign_target_soft_probs(
+    state: GameState, player: Side, mask2: np.ndarray
+) -> Tuple[np.ndarray, int, bool]:
+    """Build clean soft target distribution over legal `CHOOSE_REALIGN_TARGET` actions.
+
+    Strictly zeros negative-mod garbage targets whenever any `mod >= 0` target exists.
+    Returns `(soft2[774], best_mod, best_is_bg)`.
+    """
+    soft2 = np.zeros(NUM_ACTIONS_V2, dtype=np.float32)
+    legal_acts = [int(a) for a in np.flatnonzero(mask2)]
+    cids = [action_to_country_idx(a) for a in legal_acts if is_country_action(a)]
+    if not cids:
+        if legal_acts:
+            soft2[legal_acts] = 1.0 / len(legal_acts)
+        return soft2, 0, False
+
+    scored, _ = _rank_good_realign_targets(state, player, cids)
+    # Filter strictly to mod >= 0 targets whenever at least one non-negative target exists;
+    # if no mod >= 0 target remains AND stopping early (ACT_CONFIRM_DONE) is legal, stop cleanly!
+    non_neg = [x for x in scored if x[1] >= 0]
+    if not non_neg and bool(mask2[ACT_CONFIRM_DONE]):
+        soft2[ACT_CONFIRM_DONE] = 1.0
+        return soft2, 0, False
+    pool = non_neg if non_neg else scored
+    max_s = max(x[3] for x in pool)
+    exps = np.array([math.exp(max(-20.0, min(0.0, x[3] - max_s))) for x in pool], dtype=np.float64)
+    exps /= float(exps.sum())
+    best_item = max(pool, key=lambda x: x[3])
+    for (cid, _, _, _), prob in zip(pool, exps):
+        soft2[country_action(cid)] = float(prob)
+    return soft2, best_item[1], best_item[2]
+
+
 @torch.inference_mode()
 def collect_v1_teacher_trajectories(
     teacher: TwilightStruggleLLMPolicy,
@@ -87,12 +185,30 @@ def collect_v1_teacher_trajectories(
     temperature: float = 1.0,
     reward_cfg: RewardConfig = RewardConfig(),
     sub_batch_limit: int = 512,
-) -> List[V2Trajectory]:
-    """Roll out `num_games` self-play games with frozen v1 teacher & record exact chain-rule v2 targets."""
+    realign_mix_frac: float = 0.15,
+    realign_trigger_prob: float = 0.65,
+    gamma: float = 0.999,
+) -> Tuple[List[V2Trajectory], Dict[str, float]]:
+    """Roll out `num_games` self-play games with frozen v1 teacher & record exact chain-rule v2 targets.
+
+    On `realign_mix_frac` of games, genuinely strong high-modifier Battleground / opp-controlled
+    realignment opportunities are probed; `ACT_OP_REALIGN` op-choice overrides are kept strictly
+    on WINNING games (`pol_weight=0.0` if the player loses, preserving an unbiased critic!), while
+    `CHOOSE_REALIGN_TARGET` always receives exact modifier+value target supervision so v2 starts RL
+    with both Realignment alive and a trained targeting head (zero hardcoding in RL!).
+    """
     teacher.eval()
     n_slots = min(batch_envs, num_games)
     opp_bucket = resolve_opp_bucket_idx("self", None)
     trajs: List[V2Trajectory] = []
+    n_realign_games = int(round(num_games * max(0.0, min(1.0, realign_mix_frac))))
+    realign_stats = {
+        "realign_op_kept": 0,
+        "realign_op_dropped_loss": 0,
+        "realign_target_steps": 0,
+        "realign_target_bg": 0,
+        "realign_target_mod_sum": 0,
+    }
 
     active: List[Optional[Dict[str, Any]]] = [None] * n_slots
     next_g = 0
@@ -106,9 +222,14 @@ def collect_v1_teacher_trajectories(
         next_g += 1
         seed = seed_offset + g_idx
         env = TwilightStruggleEnv(seed=seed)
+        # Distribute realignment-probe games evenly across the wave
+        is_realign_g = (n_realign_games > 0) and (
+            ((g_idx * n_realign_games) // num_games) != (((g_idx + 1) * n_realign_games) // num_games)
+        )
         active[slot_i] = {
             "env": env,
             "rng": np.random.default_rng(seed * 13 + 7),
+            "realign_mode": is_realign_g,
             "cursors": {Side.US: PlayerEventCursor(Side.US), Side.USSR: PlayerEventCursor(Side.USSR)},
             "recs": {
                 Side.US: {
@@ -116,12 +237,14 @@ def collect_v1_teacher_trajectories(
                     "tok_turns": [], "tok_ars": [], "tok_dec_types": [],
                     "dec_states": [], "dec_masks": [], "dec_cextras": [],
                     "dec_actions": [], "dec_soft_probs": [], "dec_t_vals": [],
+                    "dec_realign_override": [],
                 },
                 Side.USSR: {
                     "tok_is_dec": [], "ev_act_ids": [], "ev_sides": [],
                     "tok_turns": [], "tok_ars": [], "tok_dec_types": [],
                     "dec_states": [], "dec_masks": [], "dec_cextras": [],
                     "dec_actions": [], "dec_soft_probs": [], "dec_t_vals": [],
+                    "dec_realign_override": [],
                 },
             },
         }
@@ -140,8 +263,22 @@ def collect_v1_teacher_trajectories(
                 continue
             term_ret = float(compute_terminal_reward(st, side, cfg=reward_cfg))
             t_vals = np.asarray(r["dec_t_vals"], dtype=np.float32)
-            # Blend 50% teacher privileged V(s) + 50% exact terminal return for calibrated critic init
-            target_v = 0.5 * t_vals + 0.5 * term_ret
+            # Match PPO's gamma=0.999 discount scale so critic calibration starts spot-on!
+            disc = (float(gamma) ** np.arange(D - 1, -1, -1, dtype=np.float64)).astype(np.float32)
+            disc_ret = term_ret * disc
+            target_v = 0.5 * t_vals + 0.5 * disc_ret
+
+            ov_flags = np.asarray(r["dec_realign_override"], dtype=bool)
+            pol_w = np.ones(D, dtype=np.float32)
+            n_ov = int(ov_flags.sum())
+            if n_ov > 0:
+                if st.winner == side:
+                    realign_stats["realign_op_kept"] += n_ov
+                else:
+                    # Drop losing op-choice overrides from policy loss while keeping critic 100% unbiased!
+                    pol_w[ov_flags] = 0.0
+                    realign_stats["realign_op_dropped_loss"] += n_ov
+
             trajs.append(
                 V2Trajectory(
                     tok_is_dec=np.asarray(r["tok_is_dec"], dtype=bool),
@@ -156,13 +293,14 @@ def collect_v1_teacher_trajectories(
                     dec_actions=np.asarray(r["dec_actions"], dtype=np.int64),
                     dec_old_logp=np.zeros(D, dtype=np.float32),
                     dec_old_values=t_vals,
-                    dec_returns=np.full(D, term_ret, dtype=np.float32),
+                    dec_returns=disc_ret.astype(np.float32),
                     dec_advantages=np.zeros(D, dtype=np.float32),
                     dec_is_explore=np.zeros(D, dtype=bool),
                     side=int(side),
                     opp_bucket=opp_bucket,
                     dec_soft_probs=np.stack(r["dec_soft_probs"], axis=0).astype(np.float32),
                     dec_teacher_value=target_v.astype(np.float32),
+                    dec_pol_weight=pol_w,
                 )
             )
         _spawn(slot_i)
@@ -272,6 +410,7 @@ def collect_v1_teacher_trajectories(
             p1 = probs1[idx]
 
             soft2 = np.zeros(NUM_ACTIONS_V2, dtype=np.float32)
+            was_realign_ov = False
             if dec is not None and dec.decision_type == DecisionType.CHOOSE_AR_CARD:
                 if mask1[ACT_CONFIRM_DONE]:
                     soft2[ACT_CONFIRM_DONE] = float(p1[ACT_CONFIRM_DONE])
@@ -296,6 +435,31 @@ def collect_v1_teacher_trajectories(
                             raw_m = np.full(len(slots), 1.0 / len(slots), dtype=np.float64)
                         for sl, p_m in zip(slots, raw_m):
                             soft2[joint_ar_action(cidx, sl)] = float(p_card * p_m)
+            elif (
+                dec is not None
+                and dec.decision_type == DecisionType.CHOOSE_OP_TYPE
+                and g["realign_mode"]
+                and bool(mask1[ACT_OP_REALIGN])
+                and dec.ops_remaining >= 2
+                and float(g["rng"].random()) < float(realign_trigger_prob)
+            ):
+                # Trigger high-value Realignment probe ONLY when a genuine mod>=+1 BG or mod>=+2 opp-ctrl target exists!
+                r_cands = legal_realign_targets(st, actor)
+                _, has_strong = _rank_good_realign_targets(st, actor, r_cands)
+                if has_strong:
+                    soft2[: len(p1)] = 0.15 * p1
+                    soft2[ACT_OP_REALIGN] += 0.85
+                    was_realign_ov = True
+                else:
+                    soft2[: len(p1)] = p1
+            elif dec is not None and dec.decision_type == DecisionType.CHOOSE_REALIGN_TARGET:
+                # Always supervise CHOOSE_REALIGN_TARGET with exact modifier + Battleground + stability ranking
+                # so v2's targeting head enters RL already knowing high-value targets (never useless mod<=0 junk)!
+                soft2, best_mod, best_bg = _build_realign_target_soft_probs(st, actor, mask2)
+                realign_stats["realign_target_steps"] += 1
+                realign_stats["realign_target_mod_sum"] += best_mod
+                if best_bg:
+                    realign_stats["realign_target_bg"] += 1
             else:
                 soft2[: len(p1)] = p1
 
@@ -308,15 +472,18 @@ def collect_v1_teacher_trajectories(
                 legal_ids = np.flatnonzero(mask2)
                 soft2[legal_ids] = 1.0 / max(1, len(legal_ids))
 
-            # Sample action from teacher distribution (optionally tempered)
-            if temperature != 1.0:
-                p_samp = np.power(np.maximum(soft2, 1e-12), 1.0 / max(1e-4, temperature)) * mask2
-                p_samp /= float(p_samp.sum())
+            # Sample action from teacher distribution (deterministic ACT_OP_REALIGN when strong probe triggers)
+            if was_realign_ov:
+                act_v2 = int(ACT_OP_REALIGN)
             else:
-                p_samp = soft2
-            p_samp64 = p_samp.astype(np.float64)
-            p_samp64 /= p_samp64.sum()
-            act_v2 = int(g["rng"].choice(NUM_ACTIONS_V2, p=p_samp64))
+                if temperature != 1.0:
+                    p_samp = np.power(np.maximum(soft2, 1e-12), 1.0 / max(1e-4, temperature)) * mask2
+                    p_samp /= float(p_samp.sum())
+                else:
+                    p_samp = soft2
+                p_samp64 = p_samp.astype(np.float64)
+                p_samp64 /= p_samp64.sum()
+                act_v2 = int(g["rng"].choice(NUM_ACTIONS_V2, p=p_samp64))
 
             r = g["recs"][actor]
             for aid, side_i, t_i, ar_i, dt_i in evs:
@@ -338,12 +505,21 @@ def collect_v1_teacher_trajectories(
             r["dec_actions"].append(act_v2)
             r["dec_soft_probs"].append(soft2)
             r["dec_t_vals"].append(float(vals1[idx]))
+            r["dec_realign_override"].append(was_realign_ov)
 
             _, done = step_env_v2(env, act_v2)
             if done:
                 _finish(slot_i)
 
-    return trajs
+    n_rt = max(1, realign_stats["realign_target_steps"])
+    summary_r = {
+        "realign_op_kept": float(realign_stats["realign_op_kept"]),
+        "realign_op_dropped_loss": float(realign_stats["realign_op_dropped_loss"]),
+        "realign_target_steps": float(realign_stats["realign_target_steps"]),
+        "realign_target_bg_pct": float(realign_stats["realign_target_bg"]) / float(n_rt) if realign_stats["realign_target_steps"] > 0 else 0.0,
+        "realign_target_avg_mod": float(realign_stats["realign_target_mod_sum"]) / float(n_rt) if realign_stats["realign_target_steps"] > 0 else 0.0,
+    }
+    return trajs, summary_r
 
 
 def distill_epoch_on_trajectories(
@@ -403,12 +579,14 @@ def distill_epoch_on_trajectories(
                 policy_only=False,
             )
 
-        # Explicit FP32 distillation losses outside autocast
+        # Explicit FP32 distillation losses outside autocast (pol_weight masks out losing realignment overrides!)
         soft_p = batch["dec_soft_probs"]
         lmask = batch["dec_legal_masks"]
+        pol_w = batch["dec_pol_weight"]
         log_p = F.log_softmax(out.masked_logits, dim=-1)
         safe_log_p = torch.where(lmask, log_p, torch.zeros_like(log_p))
-        pol_loss = -(soft_p * safe_log_p).sum(dim=-1).mean()
+        ce_per_step = -(soft_p * safe_log_p).sum(dim=-1)
+        pol_loss = (ce_per_step * pol_w).sum() / pol_w.sum().clamp_min(1.0)
         val_loss = F.mse_loss(out.value, batch["dec_teacher_value"])
         bel_loss = F.binary_cross_entropy_with_logits(
             out.opp_hand_logits, batch["dec_critic_extra"][:, :NUM_CARDS]
@@ -454,14 +632,20 @@ def run_streaming_distillation(
     lr: float = 3.0e-4,
     min_lr: float = 3.0e-5,
     weight_decay: float = 1e-2,
+    realign_mix_frac: float = 0.15,
+    resume_from: Optional[str] = None,
+    start_wave: int = 0,
     grad_checkpointing: bool = True,
     eval_pairs: int = 20,
     seed_offset: int = 500_000,
     small_test: bool = False,
 ) -> Dict[str, Any]:
-    """End-to-end streaming v1 -> v2 distillation + direct head-to-head Arena vs frozen v1 teacher."""
+    """End-to-end streaming v1 -> v2 distillation (with winning high-value realignment SFT mix) + Arena vs v1."""
     device = resolve_device()
-    print(f"[v2-distill] Device: {device} | Teacher: {teacher_path} | Output: {save_path}", flush=True)
+    print(
+        f"[v2-distill] Device: {device} | Teacher: {teacher_path} | Output: {save_path} | realign_mix={realign_mix_frac*100:.0f}%",
+        flush=True,
+    )
 
     teacher, t_info = TwilightStruggleLLMPolicy.load_checkpoint(teacher_path, device=device)
     teacher.eval()
@@ -470,10 +654,20 @@ def run_streaming_distillation(
         del teacher
         torch.cuda.empty_cache()
 
-    student = TwilightStruggleV2Policy.create_small_test_model() if small_test else TwilightStruggleV2Policy.create_v2_200m()
-    if student.init_card_semantics_from_v1_checkpoint(teacher_path):
-        print("[v2-distill] Warm-initialized card_sem_embed directly from v1 checkpoint (zero HF download).", flush=True)
-    student.to(device)
+    if resume_from:
+        student, prev_info = TwilightStruggleV2Policy.load_checkpoint(resume_from, device=device)
+        if start_wave == 0 and isinstance(prev_info, dict) and prev_info.get("distill_games"):
+            start_wave = int(prev_info["distill_games"]) // max(1, games_per_wave)
+        print(
+            f"[v2-distill] Resumed student weights from {resume_from} (starting at wave {start_wave + 1}/{waves})",
+            flush=True,
+        )
+    else:
+        student = TwilightStruggleV2Policy.create_small_test_model() if small_test else TwilightStruggleV2Policy.create_v2_200m()
+        if student.init_card_semantics_from_v1_checkpoint(teacher_path):
+            print("[v2-distill] Warm-initialized card_sem_embed directly from v1 checkpoint (zero HF download).", flush=True)
+        student.to(device)
+
     student.set_gradient_checkpointing(grad_checkpointing)
     print(f"[v2-distill] v2 Student params: {student.param_count() / 1e6:.2f}M", flush=True)
 
@@ -482,18 +676,19 @@ def run_streaming_distillation(
         betas=(0.9, 0.95),
     )
     total_ep = max(1, waves * epochs_per_wave)
-    ep_done = 0
+    ep_done = start_wave * epochs_per_wave
     history: List[Dict[str, Any]] = []
     t0 = time.time()
 
-    for w in range(waves):
+    for w in range(start_wave, waves):
         tw0 = time.time()
-        trajs = collect_v1_teacher_trajectories(
+        trajs, r_sum = collect_v1_teacher_trajectories(
             teacher=t_shadow,
             device=device,
             num_games=games_per_wave,
             batch_envs=batch_envs,
             seed_offset=seed_offset + w * games_per_wave,
+            realign_mix_frac=realign_mix_frac,
         )
         t_col = time.time() - tw0
         avg_seq = float(np.mean([t.seq_len for t in trajs])) if trajs else 0.0
@@ -501,7 +696,9 @@ def run_streaming_distillation(
         tot_dec = sum(t.num_decisions for t in trajs)
         print(
             f"[v2-distill] Wave {w + 1}/{waves}: collected {games_per_wave} games "
-            f"({len(trajs)} trajs, {tot_dec:,} dec steps, seq avg={avg_seq:.0f}/max={max_seq}) in {t_col:.1f}s",
+            f"({len(trajs)} trajs, {tot_dec:,} dec steps, seq avg={avg_seq:.0f}/max={max_seq}) in {t_col:.1f}s | "
+            f"realign_sft: op_win={int(r_sum['realign_op_kept'])} (drop_loss={int(r_sum['realign_op_dropped_loss'])}), "
+            f"targets={int(r_sum['realign_target_steps'])} (BG={r_sum['realign_target_bg_pct']*100:.0f}%, avg_mod={r_sum['realign_target_avg_mod']:+.2f})",
             flush=True,
         )
 
@@ -535,6 +732,20 @@ def run_streaming_distillation(
                 f"top1={m['top1_agree']*100:.1f}% | {m['elapsed_s']:.1f}s | peak_vram={vram_gb:.2f}GB",
                 flush=True,
             )
+            try:
+                update_active_run(
+                    status="RUNNING",
+                    stage="v2.1 Distill (196M)",
+                    round_num=ep_done,
+                    total_rounds=total_ep,
+                    message=(
+                        f"Wave {w + 1}/{waves} (ep {ep_done}/{total_ep}) | top1={m['top1_agree']*100:.1f}% "
+                        f"val_mse={m['value_mse']:.3f} bel={m['belief_bce']:.3f} | "
+                        f"realign_sft={int(r_sum['realign_op_kept'])}win/{int(r_sum['realign_target_steps'])}tgt"
+                    ),
+                )
+            except Exception:
+                pass
 
         del trajs
         gc.collect()
@@ -609,6 +820,9 @@ def main() -> None:
     p.add_argument("--grad-accum", type=int, default=6)
     p.add_argument("--lr", type=float, default=3.0e-4)
     p.add_argument("--min-lr", type=float, default=3.0e-5)
+    p.add_argument("--realign-mix", type=float, default=0.15)
+    p.add_argument("--resume", type=str, default=None)
+    p.add_argument("--start-wave", type=int, default=0)
     p.add_argument("--eval-pairs", type=int, default=20)
     p.add_argument("--no-grad-ckpt", action="store_true")
     args = p.parse_args()
@@ -624,6 +838,9 @@ def main() -> None:
         grad_accum=args.grad_accum,
         lr=args.lr,
         min_lr=args.min_lr,
+        realign_mix_frac=args.realign_mix,
+        resume_from=args.resume,
+        start_wave=args.start_wave,
         grad_checkpointing=not args.no_grad_ckpt,
         eval_pairs=args.eval_pairs,
     )

@@ -100,6 +100,7 @@ class V2Trajectory:
     # Optional soft distillation targets (used only by v2/distill.py)
     dec_soft_probs: Optional[np.ndarray] = None      # [D, 774] float32
     dec_teacher_value: Optional[np.ndarray] = None   # [D] float32
+    dec_pol_weight: Optional[np.ndarray] = None      # [D] float32 (1.0 normal, 0.0 on losing override)
 
     @property
     def seq_len(self) -> int:
@@ -178,6 +179,11 @@ def collate_v2_trajectories(
             batch["dec_teacher_value"] = _to_dev(
                 np.concatenate([t.dec_teacher_value for t in trajs], axis=0), torch.float32  # type: ignore[arg-type]
             )
+        pol_ws = [
+            t.dec_pol_weight if t.dec_pol_weight is not None else np.ones(t.num_decisions, dtype=np.float32)
+            for t in trajs
+        ]
+        batch["dec_pol_weight"] = _to_dev(np.concatenate(pol_ws, axis=0), torch.float32)
     return batch
 
 

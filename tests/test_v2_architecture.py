@@ -512,13 +512,15 @@ def test_end_to_end_distill_ppo_league_and_v2_vs_v1_arena_smoke(tmp_path: Path) 
     ).eval()
     v2_student = TwilightStruggleV2Policy.create_small_test_model()
 
-    # 1. Exact chain-rule v1 -> v2 distillation smoke test
-    t_trajs = collect_v1_teacher_trajectories(
-        teacher=v1_teacher, device=device, num_games=2, batch_envs=2, seed_offset=7000
+    # 1. Exact chain-rule v1 -> v2 distillation smoke test (incl. winning realignment SFT mix!)
+    t_trajs, r_sum = collect_v1_teacher_trajectories(
+        teacher=v1_teacher, device=device, num_games=4, batch_envs=2, seed_offset=7000, realign_mix_frac=0.50
     )
-    assert len(t_trajs) >= 2
+    assert len(t_trajs) >= 4
+    assert "realign_target_steps" in r_sum
     for tr in t_trajs:
         assert tr.dec_soft_probs is not None
+        assert tr.dec_pol_weight is not None
         assert np.allclose(tr.dec_soft_probs.sum(axis=-1), 1.0, atol=1e-4)
         assert float(tr.dec_soft_probs[~tr.dec_legal_masks].max(initial=0.0)) == 0.0
 
@@ -967,5 +969,88 @@ def test_v21_decoupled_weight_decay_vtrace_and_bt_elo_league(tmp_path: Path) -> 
         f"BT Elo league collapsed into FIFO! Kept iters: {kept_iters}, members: {lg.members}"
     )
     assert lg.members[0]["iter"] == 8 and lg.members[0]["elo"] > 1868.0
+
+
+def test_v2_leaderboard_reset_and_1500_v1_baseline_anchor(tmp_path: Path) -> None:
+    """Verify v2 leaderboard reset archives legacy v1 state and pins v1 Best Champion strictly at 1500.0."""
+    from training.leaderboard import (
+        load_leaderboard,
+        record_match_results,
+        register_checkpoint,
+        reset_leaderboard_for_v2,
+    )
+
+    ckpt_dir = tmp_path / "checkpoints"
+    ckpt_dir.mkdir(parents=True)
+    v1_file = ckpt_dir / "rl_110m_champion.pt"
+    v2_file = ckpt_dir / "v2_iter_000004.pt"
+    v1_file.write_bytes(b"v1")
+    v2_file.write_bytes(b"v2")
+
+    lb_path = ckpt_dir / "leaderboard.json"
+    arch_path = ckpt_dir / "leaderboard_v1_archive.json"
+
+    # Seed a legacy v1 leaderboard first
+    register_checkpoint(str(v1_file), stage="League PPO (102M)", round_num=4, total_games=275200, elo=1868.0, path=lb_path)
+    fresh = reset_leaderboard_for_v2(
+        v1_baseline_ckpt=str(v1_file),
+        baseline_elo=1500.0,
+        path=lb_path,
+        archive_path=arch_path,
+    )
+    assert arch_path.exists(), "Legacy v1 leaderboard archive was not created!"
+    assert fresh["v1_baseline_elo"] == 1500.0
+    v1_key = fresh["v1_baseline_key"]
+    assert fresh["checkpoints"][v1_key]["elo"] == 1500.0
+    assert fresh["checkpoints"][v1_key]["status"] == "MILESTONE"
+
+    # Register a v2 checkpoint beating v1 Best 60/80 -> v1 Best MUST remain pinned at exact 1500.0, v2 > 1500.0!
+    register_checkpoint(str(v2_file), stage="v2.1 Sequence PPO (196M)", round_num=4, total_games=1536, eval_anchor="v1_best_baseline", elo=1500.0, path=lb_path)
+    record_match_results(
+        [{"a": str(v2_file), "b": str(v1_file), "wins_a": 60.0, "games": 80, "match_id": "v2_vs_v1"}],
+        path=lb_path,
+    )
+    after = load_leaderboard(lb_path)
+    assert after["checkpoints"][v1_key]["elo"] == 1500.0
+    assert after["checkpoints"][v1_key]["elo_se"] == 0.0
+    v2_key = next(k for k in after["checkpoints"] if k != v1_key)
+    assert after["checkpoints"][v2_key]["elo"] > 1600.0
+
+
+def test_distill_realignment_modifier_and_value_targeting() -> None:
+    """Verify realignment SFT helper strictly prefers high-modifier Battlegrounds over useless mod<=0 targets."""
+    from v2.distill import _build_realign_target_soft_probs, _rank_good_realign_targets, _realign_net_modifier
+
+    env = TwilightStruggleEnv(seed=19)
+    st = env.state
+    thailand = COUNTRY_BY_NAME["Thailand"]
+    laos = COUNTRY_BY_NAME["Laos/Cambodia"]
+    malaysia = COUNTRY_BY_NAME["Malaysia"]
+    philippines = COUNTRY_BY_NAME["Philippines"]
+    st.influence[:] = 0
+    # US controls Laos & Malaysia (2 neighbors of Thailand!) + 1 US inf in Thailand vs 2 USSR inf -> net_mod = +2-1 = +1 BG!
+    # Philippines has 2 USSR inf, 0 US inf, 0 US neighbors -> net_mod = -1 non-BG!
+    st.influence[Side.US, laos] = 1
+    st.influence[Side.US, malaysia] = 2
+    st.influence[Side.US, thailand] = 1
+    st.influence[Side.USSR, thailand] = 2
+    st.influence[Side.USSR, philippines] = 2
+
+    assert _realign_net_modifier(st, Side.US, thailand) == 1
+    assert _realign_net_modifier(st, Side.US, philippines) == -1
+    _, has_strong = _rank_good_realign_targets(st, Side.US, [thailand, philippines])
+    assert has_strong is True
+    _, has_strong_phil_only = _rank_good_realign_targets(st, Side.US, [philippines])
+    assert has_strong_phil_only is False
+
+    mask = np.zeros(NUM_ACTIONS_V2, dtype=bool)
+    mask[110 + thailand] = True
+    mask[110 + philippines] = True
+    soft, best_mod, best_bg = _build_realign_target_soft_probs(st, Side.US, mask)
+    assert best_mod == 1 and best_bg is True
+    assert float(soft[110 + thailand]) == 1.0 and float(soft[110 + philippines]) == 0.0
+
+
+
 
 

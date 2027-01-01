@@ -30,6 +30,14 @@ from engine.cards import NUM_CARDS
 from eval.elo import solve_global_elo
 from model.inference import resolve_device
 from training.common import tempered_masked_logits
+from training.leaderboard import (
+    DEFAULT_STORE_PATH,
+    load_leaderboard,
+    record_match_results,
+    record_rl_step,
+    register_checkpoint,
+    update_active_run,
+)
 from training.rewards import RewardConfig
 from v2.model import TwilightStruggleV2Policy, atomic_replace, build_v2_param_groups
 from v2.rollout import (
@@ -537,12 +545,63 @@ class V2CampaignConfig:
     explore_temp: float = 1.25
     eval_every: int = 4
     eval_pairs: int = 20
-    v1_anchor_elo: float = 1868.0
+    v1_anchor_elo: float = 1500.0
     v1_bench_every_gates: int = 2
     rollback_warmup_iters: int = 5
     grad_checkpointing: bool = True
     seed_base: int = 2_000_000
     max_iters: int = 0  # 0 = run until target_games
+
+
+def _sync_v2_leaderboard_checkpoint(
+    ckpt_path: str,
+    stage: str,
+    round_num: int,
+    total_games: int,
+    elo: float,
+    source_key: Optional[str] = None,
+    arena_res: Optional[Dict[str, Any]] = None,
+    promoted: bool = False,
+    record_history: bool = True,
+) -> None:
+    """Safely register a v2 checkpoint/gate into `checkpoints/leaderboard.json`."""
+    try:
+        kw: Dict[str, Any] = {
+            "ckpt_path": ckpt_path,
+            "stage": stage,
+            "round_num": round_num,
+            "total_games": total_games,
+            "eval_anchor": "v1_best_baseline",
+            "source_key": source_key,
+            "elo": round(float(elo), 1),
+            "promoted": promoted,
+            "record_history": record_history,
+        }
+        if arena_res is not None:
+            kw.update(
+                {
+                    "vs_champ_wr": round(float(arena_res["a_win_rate"]) * 100.0, 1),
+                    "vs_champ_us": round(float(arena_res["a_win_rate_us"]) * 100.0, 1),
+                    "vs_champ_ussr": round(float(arena_res["a_win_rate_ussr"]) * 100.0, 1),
+                    "defcon1_pct": round(float(arena_res["a_defcon_suicide_pct"]) * 100.0, 1),
+                    "unforced_d1_pct": round(float(arena_res["a_unforced_d1_pct"]) * 100.0, 1),
+                    "trapped_d1_pct": round(float(arena_res["a_trapped_d1_pct"]) * 100.0, 1),
+                    "forced_d1_pct": round(float(arena_res["forced_opp_d1_pct"]) * 100.0, 1),
+                    "opp_d1_pct": round(float(arena_res["opp_d1_pct"]) * 100.0, 1),
+                    "held_sc_pct": round(float(arena_res["a_held_scoring_pct"]) * 100.0, 1),
+                    "avg_turn": round(float(arena_res["avg_turn"]), 2),
+                    "stop_reasons": arena_res.get("stop_reasons"),
+                    "win_reasons": arena_res.get("a_win_reasons"),
+                    "loss_reasons": arena_res.get("a_loss_reasons"),
+                    "style_stats": {
+                        "realign_pct": round(float(arena_res.get("a_realign_pct", 0.0)) * 100.0, 2),
+                        "coup_pct": round(float(arena_res.get("a_coup_pct", 0.0)) * 100.0, 1),
+                    },
+                }
+            )
+        register_checkpoint(**kw)
+    except Exception as exc:
+        print(f"[v2-ppo] Leaderboard sync warning: {exc}", flush=True)
 
 
 def run_v2_ppo_campaign(cfg: V2CampaignConfig) -> None:
@@ -555,37 +614,93 @@ def run_v2_ppo_campaign(cfg: V2CampaignConfig) -> None:
     champ_path = save_dir / "champion_v2_200m.pt"
     metrics_path = save_dir / "v2_metrics.jsonl"
 
+    # Respect leaderboard's configured v1 baseline Elo scale (e.g. 1500.0 = v1 Best Champion!)
+    anchor_elo = float(cfg.v1_anchor_elo)
+    v1_bench_key = str(cfg.v1_benchmark_ckpt).replace("\\", "/") if cfg.v1_benchmark_ckpt else None
+    try:
+        lb_cur = load_leaderboard(DEFAULT_STORE_PATH)
+        if lb_cur.get("v1_baseline_elo") is not None:
+            anchor_elo = float(lb_cur["v1_baseline_elo"])
+        if lb_cur.get("v1_baseline_key"):
+            v1_bench_key = str(lb_cur["v1_baseline_key"])
+    except Exception:
+        pass
+
     # Load or resume cleanly
+    init_arena_vs_v1: Optional[Dict[str, Any]] = None
     if latest_path.exists():
         policy, info = TwilightStruggleV2Policy.load_checkpoint(str(latest_path), device=device)
         start_iter = int(info.get("iter", 0))
         cum_games = int(info.get("cum_games", 0))
         champ_iter = int(info.get("champ_iter", 0))
-        champ_elo = float(info.get("champ_elo", cfg.v1_anchor_elo))
+        champ_elo = float(info.get("champ_elo", anchor_elo))
         drift_strikes = int(info.get("drift_strikes", 0))
         rollback_warmup_left = int(info.get("rollback_warmup_left", 0))
         gate_count = int(info.get("gate_count", 0))
         print(f"[v2-ppo] Resuming from {latest_path} (iter={start_iter}, games={cum_games:,}, champ_elo={champ_elo:.1f})", flush=True)
     elif Path(cfg.init_ckpt).exists():
         policy, info = TwilightStruggleV2Policy.load_checkpoint(cfg.init_ckpt, device=device)
+        init_arena_vs_v1 = info.get("vs_v1_teacher_arena") if isinstance(info, dict) else None
         start_iter = 0
         cum_games = 0
         champ_iter = 0
-        champ_elo = float(cfg.v1_anchor_elo)
+        champ_elo = anchor_elo
         drift_strikes = 0
         rollback_warmup_left = 0
         gate_count = 0
-        print(f"[v2-ppo] Starting fresh v2.1 RL from {cfg.init_ckpt} ({policy.param_count()/1e6:.2f}M params)", flush=True)
+        print(f"[v2-ppo] Starting fresh v2.1 RL from {cfg.init_ckpt} ({policy.param_count()/1e6:.2f}M params, v1_baseline={anchor_elo:.0f})", flush=True)
     else:
         raise FileNotFoundError(f"Neither {latest_path} nor init_ckpt {cfg.init_ckpt} exists!")
 
     policy.set_gradient_checkpointing(cfg.grad_checkpointing)
-    league = V2Top3League(save_dir, max_members=3, v1_anchor_elo=cfg.v1_anchor_elo)
+    league = V2Top3League(save_dir, max_members=3, v1_anchor_elo=anchor_elo)
 
     if not champ_path.exists():
         policy.save_checkpoint(str(champ_path), extra_info={"iter": champ_iter, "cum_games": cum_games, "elo": champ_elo})
     if not league.members:
-        league.add_champion(policy, champ_iter, cum_games, champ_elo, extra_info={"iter": champ_iter, "elo": champ_elo})
+        seed_lg_path = league.add_champion(policy, champ_iter, cum_games, champ_elo, extra_info={"iter": champ_iter, "elo": champ_elo})
+        # Seed leaderboard & BT graph immediately from distillation's head-to-head Arena vs v1 Best Champion!
+        if isinstance(init_arena_vs_v1, dict) and int(init_arena_vs_v1.get("games", 0)) > 0:
+            iw = float(init_arena_vs_v1.get("a_wins", 0)) + 0.5 * float(init_arena_vs_v1.get("draws", 0))
+            ig = int(init_arena_vs_v1["games"])
+            league.record_match(league.member_key(champ_iter), V1_ANCHOR_KEY, iw, ig)
+            champ_elo = next((float(m["elo"]) for m in league.members if m["key"] == league.member_key(champ_iter)), anchor_elo)
+            if v1_bench_key:
+                try:
+                    record_match_results(
+                        [
+                            {
+                                "a": seed_lg_path,
+                                "b": v1_bench_key,
+                                "wins_a": iw,
+                                "games": ig,
+                                "match_id": "v2_distill_vs_v1_baseline",
+                            }
+                        ]
+                    )
+                except Exception:
+                    pass
+            _sync_v2_leaderboard_checkpoint(
+                seed_lg_path,
+                stage="v2.1 Distill (196M)",
+                round_num=0,
+                total_games=0,
+                elo=champ_elo,
+                arena_res=init_arena_vs_v1,
+                promoted=False,
+                record_history=True,
+            )
+            _sync_v2_leaderboard_checkpoint(
+                str(champ_path),
+                stage="v2.1 Distill (196M)",
+                round_num=0,
+                total_games=0,
+                elo=champ_elo,
+                source_key=seed_lg_path,
+                arena_res=init_arena_vs_v1,
+                promoted=False,
+                record_history=False,
+            )
 
     optimizer = torch.optim.AdamW(
         build_v2_param_groups(policy, lr=cfg.base_lr, weight_decay=cfg.weight_decay),
@@ -597,7 +712,8 @@ def run_v2_ppo_campaign(cfg: V2CampaignConfig) -> None:
             optimizer.load_state_dict(opt_sd)
             print(f"[v2-ppo] Restored AdamW state from {optim_path}", flush=True)
         except Exception as exc:
-            print(f"[v2-ppo] Warning: could not restore optimizer ({exc}); starting fresh AdamW.", flush=True)
+            print(f"[v2-ppo] Warning: could not restore optimizer ({exc}); starting fresh AdamW with warmup.", flush=True)
+            rollback_warmup_left = max(rollback_warmup_left, min(3, max(1, int(cfg.rollback_warmup_iters))))
 
     rollout_shadow = policy.create_rollout_shadow(device=device) if device.type == "cuda" else policy
     rng = np.random.default_rng(cfg.seed_base + start_iter)
@@ -766,11 +882,13 @@ def run_v2_ppo_campaign(cfg: V2CampaignConfig) -> None:
 
             cand_key = league.member_key(it)
             prev_champ_key = league.member_key(champ_iter)
+            prev_champ_lg_path = str(league.league_dir / f"{prev_champ_key}.pt")
             if promoted:
                 drift_strikes = 0
                 league.record_match(cand_key, prev_champ_key, tot_w, tot_g)
                 # Connect new champion directly to remaining older league members (10 pairs = 20g each)
                 # so Global BT Elo ranks true strength & prevents FIFO eviction of strong older styles!
+                mini_records: List[tuple[str, float, int]] = []
                 for m_idx, mem in enumerate(list(league.members)):
                     if mem["key"] in (cand_key, prev_champ_key) or not Path(mem["path"]).exists():
                         continue
@@ -790,6 +908,7 @@ def run_v2_ppo_campaign(cfg: V2CampaignConfig) -> None:
                     del old_eval
                     mw = float(mini["a_wins"]) + 0.5 * float(mini["draws"])
                     league.record_match(cand_key, mem["key"], mw, int(mini["games"]))
+                    mini_records.append((mem["path"], mw, int(mini["games"])))
 
                 added_path = league.add_champion(
                     policy, it, cum_games, extra_info={"iter": it, "cum_games": cum_games}
@@ -799,6 +918,41 @@ def run_v2_ppo_campaign(cfg: V2CampaignConfig) -> None:
                 policy.save_checkpoint(
                     str(champ_path),
                     extra_info={"iter": it, "cum_games": cum_games, "elo": champ_elo, "gate": gate_res},
+                )
+                try:
+                    lb_matches: List[Dict[str, Any]] = []
+                    if Path(prev_champ_lg_path).exists():
+                        lb_matches.append(
+                            {
+                                "a": added_path,
+                                "b": prev_champ_lg_path,
+                                "wins_a": tot_w,
+                                "games": tot_g,
+                                "match_id": f"v2_gate_{gate_count}",
+                            }
+                        )
+                    for p_i, (mp, mw, mg) in enumerate(mini_records):
+                        if Path(mp).exists():
+                            lb_matches.append(
+                                {
+                                    "a": added_path,
+                                    "b": mp,
+                                    "wins_a": mw,
+                                    "games": mg,
+                                    "match_id": f"v2_peer_{gate_count}_{p_i}",
+                                }
+                            )
+                    if lb_matches:
+                        record_match_results(lb_matches)
+                except Exception as exc:
+                    print(f"[v2-ppo] Leaderboard match record warning: {exc}", flush=True)
+                _sync_v2_leaderboard_checkpoint(
+                    added_path, stage="v2.1 Sequence PPO (196M)", round_num=it, total_games=cum_games,
+                    elo=champ_elo, arena_res=gate_res, promoted=True, record_history=True,
+                )
+                _sync_v2_leaderboard_checkpoint(
+                    str(champ_path), stage="v2.1 Sequence PPO (196M)", round_num=it, total_games=cum_games,
+                    elo=champ_elo, source_key=added_path, arena_res=gate_res, promoted=True, record_history=False,
                 )
                 if cached_league_path == added_path:
                     del cached_league_model
@@ -863,8 +1017,24 @@ def run_v2_ppo_campaign(cfg: V2CampaignConfig) -> None:
                 ckey = league.member_key(champ_iter)
                 league.record_match(ckey, V1_ANCHOR_KEY, vw, int(v1_res["games"]))
                 champ_elo = next((float(m["elo"]) for m in league.members if m["key"] == ckey), league.top_elo(fallback=champ_elo))
+                champ_lg_path = str(league.league_dir / f"{ckey}.pt")
+                if v1_bench_key and Path(champ_lg_path).exists():
+                    try:
+                        record_match_results(
+                            [
+                                {
+                                    "a": champ_lg_path,
+                                    "b": v1_bench_key,
+                                    "wins_a": vw,
+                                    "games": int(v1_res["games"]),
+                                    "match_id": f"v2_vs_v1_baseline_{gate_count}",
+                                }
+                            ]
+                        )
+                    except Exception as exc:
+                        print(f"[v2-ppo] Leaderboard v1-bench sync warning: {exc}", flush=True)
                 print(
-                    f"  [v2 Champ vs Frozen v1 {cfg.v1_anchor_elo:.0f} Champ ({v1_res['games']}g, T=1.0)] "
+                    f"  [v2 Champ vs Frozen v1 Best ({anchor_elo:.0f}) ({v1_res['games']}g, T=1.0)] "
                     f"WR={v1_res['a_win_rate']*100:.1f}% (US {v1_res['a_win_rate_us']*100:.1f}% / "
                     f"USSR {v1_res['a_win_rate_ussr']*100:.1f}%) | BT_Elo={champ_elo:.1f} | "
                     f"uD1={v1_res['a_unforced_d1_pct']*100:.1f}% | realign={v1_res['a_realign_pct']*100:.2f}%",
@@ -874,7 +1044,58 @@ def run_v2_ppo_campaign(cfg: V2CampaignConfig) -> None:
                 if device.type == "cuda":
                     torch.cuda.empty_cache()
 
-        # 4. Atomic crash-safe checkpoint + optimizer + metrics log
+        # 4. Sync live telemetry to `checkpoints/leaderboard.json` + atomic checkpoint & JSONL log
+        try:
+            r_tot_d1 = float(r_stats["unforced_d1_pct"] + r_stats["trapped_d1_pct"]) * 100.0
+            rollout_payload = {
+                "games": int(r_stats["games"]),
+                "avg_turn": round(float(r_stats["avg_turn"]), 2),
+                "roll_lg_wr": round(float(r_stats["league_wr"]) * 100.0, 1) if r_stats["league_wr"] is not None else None,
+                "roll_us_wr": round(float(r_stats["self_us_wr"]) * 100.0, 1),
+                "roll_ussr_wr": round(float(r_stats["self_ussr_wr"]) * 100.0, 1),
+                "defcon1_pct": round(r_tot_d1, 1),
+                "unforced_d1_pct": round(float(r_stats["unforced_d1_pct"]) * 100.0, 1),
+                "forced_d1_pct": round(float(r_stats["forced_opp_d1_pct"]) * 100.0, 1),
+                "held_sc_pct": round(float(r_stats["held_scoring_pct"]) * 100.0, 1),
+                "vf_loss": round(float(p_stats["vf_loss"]), 4),
+                "kl": round(float(p_stats["approx_kl"]), 4),
+                "ent": round(float(p_stats["norm_ent"]), 4),
+                "stop_reasons": r_stats["stop_reasons"],
+            }
+            update_active_run(
+                status="RUNNING",
+                stage="v2.1 Sequence PPO (196M)",
+                round_num=it,
+                total_rounds=max(1, cfg.target_games // max(1, cfg.games_per_iter)),
+                message=(
+                    f"Games {cum_games:,} | v2 BT Elo={champ_elo:.0f} (v1 Best={anchor_elo:.0f}) | "
+                    f"seq={r_stats['avg_seq_len']:.0f}/{r_stats['max_seq_len']} | "
+                    f"uD1={r_stats['unforced_d1_pct']*100:.1f}% realign={r_stats['realign_pct']*100:.2f}%"
+                ),
+                rollout_stats=rollout_payload,
+            )
+            record_rl_step(
+                round_num=it,
+                total_games=cum_games,
+                games=int(r_stats["games"]),
+                avg_turn=float(r_stats["avg_turn"]),
+                avg_space_us=0.0,
+                avg_space_ussr=0.0,
+                stop_reasons=r_stats["stop_reasons"],
+                roll_lg_wr=rollout_payload["roll_lg_wr"],
+                roll_us_wr=rollout_payload["roll_us_wr"],
+                roll_ussr_wr=rollout_payload["roll_ussr_wr"],
+                defcon1_pct=rollout_payload["defcon1_pct"],
+                unforced_d1_pct=rollout_payload["unforced_d1_pct"],
+                forced_d1_pct=rollout_payload["forced_d1_pct"],
+                held_sc_pct=rollout_payload["held_sc_pct"],
+                vf_loss=rollout_payload["vf_loss"],
+                kl=rollout_payload["kl"],
+                ent=rollout_payload["ent"],
+            )
+        except Exception as exc:
+            print(f"[v2-ppo] Leaderboard telemetry warning: {exc}", flush=True)
+
         policy.save_checkpoint(
             str(latest_path),
             extra_info={
